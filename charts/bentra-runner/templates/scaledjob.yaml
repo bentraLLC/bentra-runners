@@ -1,0 +1,113 @@
+{{- if .Values.keda.enabled }}
+# KEDA ScaledJob — ephemeral per-job pods.
+# Requires KEDA v2+ installed in the cluster (https://keda.sh/docs/deploy/).
+# KEDA polls the Bentra queue-depth API using the runner token to determine
+# how many pods to spawn. One pod per queued job; pods exit after completion.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: {{ include "bentra-runner.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bentra-runner.labels" . | nindent 4 }}
+spec:
+  jobTargetRef:
+    template:
+      metadata:
+        labels:
+          {{- include "bentra-runner.selectorLabels" . | nindent 10 }}
+          {{- with .Values.podLabels }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
+        {{- with .Values.podAnnotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        serviceAccountName: {{ include "bentra-runner.serviceAccountName" . }}
+        automountServiceAccountToken: true
+        restartPolicy: Never
+        {{- with .Values.imagePullSecrets }}
+        imagePullSecrets:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.nodeSelector }}
+        nodeSelector:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.tolerations }}
+        tolerations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.affinity }}
+        affinity:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          fsGroup: 1000
+        containers:
+          - name: worker
+            image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+            imagePullPolicy: {{ .Values.image.pullPolicy }}
+            command: ["python3", "/app/worker.py"]
+            resources:
+              {{- toYaml .Values.resources | nindent 14 }}
+            envFrom:
+              - configMapRef:
+                  name: {{ include "bentra-runner.fullname" . }}-config
+              - secretRef:
+                  name: {{ include "bentra-runner.fullname" . }}-secrets
+            {{- with .Values.extraEnv }}
+            env:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+            volumeMounts:
+              - name: workspace
+                mountPath: /workspace
+              {{- with .Values.extraVolumeMounts }}
+              {{- toYaml . | nindent 14 }}
+              {{- end }}
+        volumes:
+          - name: workspace
+            emptyDir:
+              sizeLimit: {{ .Values.workspace.size }}
+          {{- with .Values.extraVolumes }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
+
+  pollingInterval: {{ .Values.keda.pollingInterval }}
+  successfulJobsHistoryLimit: {{ .Values.keda.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.keda.failedJobsHistoryLimit }}
+  maxReplicaCount: {{ .Values.keda.maxReplicas }}
+
+  scalingStrategy:
+    strategy: "accurate"
+
+  triggers:
+    - type: metrics-api
+      metadata:
+        # Bentra returns {"count": N} for queued jobs assigned to this runner pool.
+        # The runner token is used to identify the pool — no pool ID required.
+        targetValue: "1"
+        activationValue: "1"
+        url: "{{ .Values.runner.controlPlane }}/api/v1/runner/queue-depth/"
+        valueLocation: "count"
+      authenticationRef:
+        name: {{ include "bentra-runner.fullname" . }}-keda-auth
+
+---
+# Supplies the runner token to KEDA as a Bearer token for the queue-depth API call.
+# Note: the Bentra queue-depth endpoint must accept Authorization: Bearer <token>.
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ include "bentra-runner.fullname" . }}-keda-auth
+  namespace: {{ .Release.Namespace }}
+spec:
+  secretTargetRef:
+    - parameter: bearerToken
+      name: {{ include "bentra-runner.fullname" . }}-secrets
+      key: BENTRA_RUNNER_TOKEN
+{{- end }}

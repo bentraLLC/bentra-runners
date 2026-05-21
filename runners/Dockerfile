@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1
+# Multi-stage Dockerfile for Bento Runner Platform
+# Executes infrastructure and deployment workflows in isolated containers
+
+# Stage 1: Base system dependencies
+FROM python:3.11-slim AS base
+
+# Install core system tools required for workflow execution
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    wget \
+    jq \
+    ca-certificates \
+    gnupg \
+    unzip \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# Stage 2: Install kubectl
+FROM base AS kubectl
+
+# Install kubectl v1.31 via direct binary download (avoids GPG v3 signature issue in Debian trixie)
+RUN ARCH=$(dpkg --print-architecture) && \
+    curl -fsSL "https://dl.k8s.io/release/v1.31.0/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl && \
+    chmod +x /usr/local/bin/kubectl
+
+# Stage 3: Install Terraform version manager (tfenv)
+FROM kubectl AS terraform
+
+# Install tfenv for Terraform version management
+RUN git clone --depth=1 https://github.com/tfutils/tfenv.git /opt/tfenv && \
+    ln -s /opt/tfenv/bin/* /usr/local/bin/
+
+# Pre-install common Terraform versions for faster workflow execution
+RUN tfenv install 1.5.5 && \
+    tfenv use 1.5.5
+
+# Stage 4: Install OpenTofu version manager (tofuenv)
+FROM terraform AS opentofu
+
+# Install tofuenv for OpenTofu version management
+RUN git clone --depth=1 https://github.com/tofuutils/tofuenv.git /opt/tofuenv && \
+    ln -s /opt/tofuenv/bin/* /usr/local/bin/
+
+# Pre-install common OpenTofu versions
+RUN tofuenv install 1.6.0 && \
+    tofuenv install 1.7.0 && \
+    tofuenv install latest && \
+    tofuenv use latest
+
+# Stage 5: Final application image
+FROM opentofu AS final
+
+# Version stamping — passed by CI as --build-arg RUNNER_VERSION=vX.Y.Z
+ARG RUNNER_VERSION=dev
+ENV RUNNER_VERSION=${RUNNER_VERSION}
+LABEL org.opencontainers.image.source=https://github.com/bentraLLC/bentra-runners
+LABEL org.opencontainers.image.description="Bentra workflow runner"
+LABEL org.opencontainers.image.version=${RUNNER_VERSION}
+
+# Ensure version managers are in PATH
+ENV PATH="/opt/tfenv/bin:/opt/tofuenv/bin:${PATH}"
+
+# Create non-root user and directories first (rarely changes, maximizes cache hits)
+RUN useradd -m -u 1000 appuser && \
+    mkdir -p /app /workspace && \
+    chown -R appuser:appuser /app /workspace /opt/tfenv /opt/tofuenv
+
+WORKDIR /app
+
+# Copy and install Python dependencies with BuildKit cache mount
+# Cache persists between builds, dramatically speeding up pip installs
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements.txt
+
+# Copy application code last (changes most frequently)
+COPY --chown=appuser:appuser worker.py metrics.py openbao_auth.py vcs_credentials_client.py ./
+
+# Switch to non-root user for security
+USER appuser
+
+# Execute workflows in workspace directory
+WORKDIR /workspace
+
+# Start the RabbitMQ worker
+ENTRYPOINT ["python3", "/app/worker.py"]
+
