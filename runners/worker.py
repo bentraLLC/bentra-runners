@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import shutil
@@ -44,6 +45,29 @@ LOG_BATCH_FLUSH_INTERVAL = float(os.environ.get('LOG_BATCH_FLUSH_INTERVAL', 0.2)
 LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() == 'true'
 
 __version__ = os.getenv("RUNNER_VERSION", "dev")
+
+RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
+
+
+def _report_health(status: str, mode: str = "continuous", job_id: str | None = None) -> None:
+    """Report runner presence to Bentra control plane. Best-effort — never blocks execution."""
+    if not BENTRA_API_URL or not BENTRA_RUNNER_TOKEN:
+        return
+    try:
+        requests.post(
+            f"{BENTRA_API_URL}/api/runner/health/",
+            json={
+                "instance_id": RUNNER_INSTANCE_ID,
+                "version": __version__,
+                "mode": mode,
+                "status": status,
+                "job_id": str(job_id) if job_id else None,
+            },
+            headers={"Authorization": f"Bearer {BENTRA_RUNNER_TOKEN}"},
+            timeout=5,
+        )
+    except Exception:
+        pass
 
 
 class StructuredLogger:
@@ -1180,6 +1204,7 @@ class WorkflowRunner:
     def start_consuming(self):
         """Start consuming jobs from Bentra API (continuous mode)"""
         logger.info(f"Starting continuous runner, polling {BENTRA_API_URL}...")
+        _report_health("idle", mode="continuous")
         try:
             while True:
                 try:
@@ -1188,6 +1213,7 @@ class WorkflowRunner:
                         timeout=35,
                     )
                     if resp.status_code == 204:
+                        _report_health("idle", mode="continuous")
                         continue  # server already waited 30s; re-poll immediately
                     if resp.ok:
                         try:
@@ -1196,7 +1222,9 @@ class WorkflowRunner:
                             logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
                             time.sleep(5)
                             continue
+                        _report_health("active", mode="continuous", job_id=job.get("deployment_id"))
                         self.process_job(job)
+                        _report_health("idle", mode="continuous")
                     else:
                         logger.error(f"Unexpected status {resp.status_code}, retrying in 5s")
                         time.sleep(5)
@@ -1236,6 +1264,7 @@ class WorkflowRunner:
             return EXIT_INFRASTRUCTURE
 
         job = resp.json()
+        _report_health("active", mode="ephemeral", job_id=job.get("deployment_id"))
         self.process_job(job)
         return EXIT_SUCCESS if self.last_job_success else EXIT_JOB_FAILURE
 
