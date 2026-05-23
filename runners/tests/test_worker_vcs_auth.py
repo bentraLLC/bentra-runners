@@ -1,9 +1,7 @@
-import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 RUNNERS_DIR = Path(__file__).resolve().parents[1]
@@ -14,67 +12,89 @@ from worker import WorkflowRunner
 
 
 class WorkerVCSAuthTests(unittest.TestCase):
-    def _build_message(self, auth_type):
+    def _build_job(self, auth_type):
         return {
+            "job_id": "job-1",
             "execution_id": "exec-1",
             "workflow_id": "wf-1",
-            "repo_url": "https://github.com/example/repo.git",
-            "repo_branch": "main",
+            "deployment_id": "deploy-1",
+            "repo": {
+                "url": "https://github.com/example/repo.git",
+                "branch": "main",
+            },
             "workflow_file_path": ".bento/WORKFLOW/workflow.yml",
             "vcs_connector": {
                 "id": "connector-1",
                 "vcs_type": "github",
                 "auth_type": auth_type,
             },
-            "workflow": {},
         }
 
-    def _run_process_message_for_auth_type(self, auth_type):
+    def _make_mock_executor(self, step_result=None):
+        mock_executor = MagicMock()
+        mock_executor.timeout = 1800
+        mock_executor.setup_workflow_tools.return_value = {"errors": []}
+        mock_executor.install_dependencies.return_value = []
+        if step_result:
+            mock_executor.execute_step.return_value = step_result
+        return mock_executor
+
+    def _run_process_job_for_auth_type(self, auth_type):
         runner = WorkflowRunner()
-        runner.publish_result = MagicMock()
-        runner.publish_to_retry_queue = MagicMock()
-        runner.publish_to_dlq = MagicMock()
+        runner.post_completion = MagicMock()
         runner.vcs_credentials_client.fetch_token = MagicMock(return_value="token-123")
         runner.clone_repository = MagicMock(return_value=True)
-        runner.load_workflow = MagicMock(return_value={"steps": []})
+        runner.load_workflow = MagicMock(
+            return_value={"steps": [{"name": "Init", "run": "echo hello"}]}
+        )
 
-        channel = MagicMock()
-        method = SimpleNamespace(delivery_tag="tag-1")
+        fake_step_result = {
+            "name": "Init",
+            "status": "success",
+            "started_at": "2026-01-01T00:00:00",
+            "completed_at": "2026-01-01T00:00:01",
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "tool_versions": {},
+        }
 
-        payload = self._build_message(auth_type)
-        with patch("worker.LOG_STREAMING_ENABLED", False):
-            runner.process_message(channel, method, None, json.dumps(payload).encode())
+        job = self._build_job(auth_type)
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor") as mock_executor_class,
+            patch("worker.ensure_openbao_token_in_env", return_value=None),
+        ):
+            mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
+            runner.process_job(job)
 
         runner.clone_repository.assert_called_once()
         clone_call = runner.clone_repository.call_args
         self.assertEqual(clone_call.args[2], "token-123")
-        self.assertEqual(runner.publish_result.call_count, 1)
+        self.assertEqual(runner.post_completion.call_count, 1)
 
-    def test_process_message_pat_clones_with_fetched_token(self):
-        self._run_process_message_for_auth_type("pat")
+    def test_process_job_pat_clones_with_fetched_token(self):
+        self._run_process_job_for_auth_type("pat")
 
-    def test_process_message_github_app_clones_with_fetched_token(self):
-        self._run_process_message_for_auth_type("github_app")
+    def test_process_job_github_app_clones_with_fetched_token(self):
+        self._run_process_job_for_auth_type("github_app")
 
-    def test_unknown_auth_type_fails_with_clear_error(self):
+    def test_vcs_credentials_fetch_failure_captured_in_result(self):
         runner = WorkflowRunner()
-        runner.publish_result = MagicMock()
-        runner.publish_to_retry_queue = MagicMock()
-        runner.publish_to_dlq = MagicMock()
+        runner.post_completion = MagicMock()
+        runner.vcs_credentials_client.fetch_token = MagicMock(
+            side_effect=RuntimeError("VCS connector not found: connector-1")
+        )
         runner.clone_repository = MagicMock()
-        runner.load_workflow = MagicMock(return_value={"steps": []})
 
-        channel = MagicMock()
-        method = SimpleNamespace(delivery_tag="tag-1")
-        payload = self._build_message("oauth")
-
+        job = self._build_job("pat")
         with patch("worker.LOG_STREAMING_ENABLED", False):
-            runner.process_message(channel, method, None, json.dumps(payload).encode())
+            runner.process_job(job)
 
         self.assertEqual(runner.clone_repository.call_count, 0)
-        published_result = runner.publish_result.call_args.args[0]
-        self.assertIn("Unsupported vcs_connector auth_type", published_result["error"])
-        self.assertIn("auth_type=oauth", published_result["error"])
+        posted_result = runner.post_completion.call_args.args[1]
+        self.assertIn("Failed to fetch VCS credentials", posted_result["error"])
+        self.assertIn("connector-1", posted_result["error"])
 
     @patch("worker.Repo.clone_from")
     def test_clone_failure_audit_redacts_token(self, mock_clone_from):
@@ -104,60 +124,54 @@ class WorkerVCSAuthTests(unittest.TestCase):
 
     def test_empty_steps_fails_with_clear_error(self):
         runner = WorkflowRunner()
-        runner.publish_result = MagicMock()
-        runner.publish_to_retry_queue = MagicMock()
-        runner.publish_to_dlq = MagicMock()
+        runner.post_completion = MagicMock()
         runner.vcs_credentials_client.fetch_token = MagicMock(return_value="token-123")
         runner.clone_repository = MagicMock(return_value=True)
         runner.load_workflow = MagicMock(return_value={"name": "No Steps", "steps": []})
 
-        channel = MagicMock()
-        method = SimpleNamespace(delivery_tag="tag-1")
-        payload = self._build_message("pat")
+        job = self._build_job("pat")
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor") as mock_executor_class,
+            patch("worker.ensure_openbao_token_in_env", return_value=None),
+        ):
+            mock_executor_class.return_value = self._make_mock_executor()
+            runner.process_job(job)
 
-        with patch("worker.LOG_STREAMING_ENABLED", False), patch("worker.ensure_openbao_token_in_env", return_value=None):
-            runner.process_message(channel, method, None, json.dumps(payload).encode())
-
-        published_result = runner.publish_result.call_args.args[0]
-        self.assertEqual(published_result["status"], "failed_permanently")
-        self.assertIn("no executable steps", published_result["error"])
+        posted_result = runner.post_completion.call_args.args[1]
+        self.assertEqual(posted_result["status"], "failed")
+        self.assertIn("no executable steps", posted_result["error"])
 
     def test_steps_without_run_fail_with_clear_error(self):
         runner = WorkflowRunner()
-        runner.publish_result = MagicMock()
-        runner.publish_to_retry_queue = MagicMock()
-        runner.publish_to_dlq = MagicMock()
+        runner.post_completion = MagicMock()
         runner.vcs_credentials_client.fetch_token = MagicMock(return_value="token-123")
         runner.clone_repository = MagicMock(return_value=True)
         runner.load_workflow = MagicMock(
             return_value={"name": "No Executable Steps", "steps": [{"name": "Missing Run"}]}
         )
 
-        channel = MagicMock()
-        method = SimpleNamespace(delivery_tag="tag-1")
-        payload = self._build_message("pat")
+        job = self._build_job("pat")
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor") as mock_executor_class,
+            patch("worker.ensure_openbao_token_in_env", return_value=None),
+        ):
+            mock_executor_class.return_value = self._make_mock_executor()
+            runner.process_job(job)
 
-        with patch("worker.LOG_STREAMING_ENABLED", False), patch("worker.ensure_openbao_token_in_env", return_value=None):
-            runner.process_message(channel, method, None, json.dumps(payload).encode())
-
-        published_result = runner.publish_result.call_args.args[0]
-        self.assertEqual(published_result["status"], "failed_permanently")
-        self.assertIn("no executable steps", published_result["error"])
+        posted_result = runner.post_completion.call_args.args[1]
+        self.assertEqual(posted_result["status"], "failed")
+        self.assertIn("no executable steps", posted_result["error"])
 
     def test_valid_run_step_still_succeeds(self):
         runner = WorkflowRunner()
-        runner.publish_result = MagicMock()
-        runner.publish_to_retry_queue = MagicMock()
-        runner.publish_to_dlq = MagicMock()
+        runner.post_completion = MagicMock()
         runner.vcs_credentials_client.fetch_token = MagicMock(return_value="token-123")
         runner.clone_repository = MagicMock(return_value=True)
         runner.load_workflow = MagicMock(
             return_value={"name": "Valid Workflow", "steps": [{"name": "Init", "run": "tofu init"}]}
         )
-
-        channel = MagicMock()
-        method = SimpleNamespace(delivery_tag="tag-1")
-        payload = self._build_message("github_app")
 
         fake_step_result = {
             "name": "Init",
@@ -170,16 +184,18 @@ class WorkerVCSAuthTests(unittest.TestCase):
             "tool_versions": {},
         }
 
+        job = self._build_job("github_app")
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor") as mock_executor_class,
             patch("worker.ensure_openbao_token_in_env", return_value=None),
-            patch("worker.WorkflowExecutor.execute_step", return_value=fake_step_result),
         ):
-            runner.process_message(channel, method, None, json.dumps(payload).encode())
+            mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
+            runner.process_job(job)
 
-        published_result = runner.publish_result.call_args.args[0]
-        self.assertEqual(published_result["status"], "success")
-        self.assertEqual(len(published_result["steps"]), 1)
+        posted_result = runner.post_completion.call_args.args[1]
+        self.assertEqual(posted_result["status"], "success")
+        self.assertEqual(len(posted_result["steps"]), 1)
 
 
 if __name__ == "__main__":
