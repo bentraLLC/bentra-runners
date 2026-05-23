@@ -55,7 +55,7 @@ def _report_health(status: str, mode: str = "continuous", job_id: str | None = N
         return
     try:
         requests.post(
-            f"{BENTRA_API_URL}/api/runner/health/",
+            f"{BENTRA_API_URL}/api/v1/runner/health/",
             json={
                 "instance_id": RUNNER_INSTANCE_ID,
                 "version": __version__,

@@ -81,6 +81,7 @@ spec:
   successfulJobsHistoryLimit: {{ .Values.keda.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ .Values.keda.failedJobsHistoryLimit }}
   maxReplicaCount: {{ .Values.keda.maxReplicas }}
+  minReplicaCount: {{ .Values.keda.minReplicas }}
 
   scalingStrategy:
     strategy: "accurate"
