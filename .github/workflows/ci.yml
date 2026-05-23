@@ -18,7 +18,10 @@ jobs:
         run: helm lint charts/bentra-runner/ --set runner.token=rnr_placeholder
 
       - name: Dockerfile lint (hadolint)
-        run: docker run --rm -i hadolint/hadolint < runners/Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: runners/Dockerfile
+          failure-threshold: error
 
   test:
     name: Test
@@ -36,10 +39,10 @@ jobs:
             runners/tests/requirements.txt
 
       - name: Install dependencies
-        run: pip install -r runners/requirements.txt -r runners/tests/requirements.txt
+        run: pip install pytest -r runners/requirements.txt -r runners/tests/requirements.txt
 
       - name: Run tests
-        run: pytest runners/tests/ -v
+        run: python -m pytest runners/tests/ -v
 
   build-validate:
     name: Build validate
