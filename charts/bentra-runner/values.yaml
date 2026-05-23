@@ -62,6 +62,8 @@ config:
   logStreamingEnabled: "true"
   logBatchSize: "10"
   logBatchFlushInterval: "0.2"
+  # Set to "false" when using self-signed certs or plain HTTP in local dev
+  tlsVerify: "true"
 
 openbao:
   addr: ""

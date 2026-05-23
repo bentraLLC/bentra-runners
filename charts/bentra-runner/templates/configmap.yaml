@@ -14,6 +14,7 @@ data:
   LOG_STREAMING_ENABLED: {{ .Values.config.logStreamingEnabled | quote }}
   LOG_BATCH_SIZE: {{ .Values.config.logBatchSize | quote }}
   LOG_BATCH_FLUSH_INTERVAL: {{ .Values.config.logBatchFlushInterval | quote }}
+  BENTRA_TLS_VERIFY: {{ .Values.config.tlsVerify | quote }}
   {{- if .Values.pushgateway.url }}
   PUSHGATEWAY_URL: {{ .Values.pushgateway.url | quote }}
   {{- end }}

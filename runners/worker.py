@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 # Configuration from environment variables
 BENTRA_API_URL = os.environ.get('BENTRA_API_URL', '').rstrip('/')
 BENTRA_RUNNER_TOKEN = os.environ.get('BENTRA_RUNNER_TOKEN', '')
+_tls_verify_raw = os.environ.get('BENTRA_TLS_VERIFY', 'true').lower()
+BENTRA_TLS_VERIFY = _tls_verify_raw not in ('false', '0', 'no')
 EXECUTION_TIMEOUT = int(os.environ.get('EXECUTION_TIMEOUT', 1800))  # 30 minutes
 STEP_TIMEOUT = int(os.environ.get('STEP_TIMEOUT', 300))  # 5 minutes
 
@@ -829,6 +831,7 @@ class WorkflowRunner:
 
         # Setup HTTP session with bearer token auth
         self._session = requests.Session()
+        self._session.verify = BENTRA_TLS_VERIFY
         self._session.headers["Authorization"] = f"Bearer {BENTRA_RUNNER_TOKEN}"
 
         self.vcs_credentials_client = VCSCredentialsClient(
