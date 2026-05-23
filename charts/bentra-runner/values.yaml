@@ -1,0 +1,123 @@
+image:
+  repository: ghcr.io/bentrallc/runner
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+# imagePullSecrets: for private registry mirrors (enterprise / airgap)
+# Example:
+#   imagePullSecrets:
+#     - name: my-registry-secret
+imagePullSecrets: []
+
+runner:
+  # Required: RunnerToken from Bentra UI (format: rnr_...)
+  token: ""
+  controlPlane: "https://app.bentra.io"
+  wsUrl: "wss://app.bentra.io"
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  # Annotations to add to the service account (e.g. for AWS IRSA or GCP Workload Identity)
+  annotations: {}
+  # Override the generated service account name
+  name: ""
+
+# Deployment — always-on worker (default mode, no external dependencies)
+# The runner connects to Bentra's WebSocket and processes jobs as they are dispatched.
+# Works on any Kubernetes cluster with no additional tooling required.
+deployment:
+  enabled: true
+  replicas: 1
+
+# KEDA ScaledJob — ephemeral per-job pods (optional, requires KEDA v2+)
+# When enabled, KEDA polls the Bentra queue-depth API to scale pods up/down.
+# Provides stronger isolation: each job runs in a fresh pod and exits on completion.
+# Disable `deployment` and enable `keda` to use this mode exclusively.
+keda:
+  enabled: false
+  pollingInterval: 15
+  maxReplicas: 10
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+
+resources:
+  requests:
+    memory: "512Mi"
+    cpu: "500m"
+  limits:
+    memory: "2Gi"
+    cpu: "2000m"
+
+# Persistent workspace volume per job (emptyDir)
+workspace:
+  size: "5Gi"
+
+config:
+  executionTimeout: "1800"
+  stepTimeout: "300"
+  logLevel: "INFO"
+  logStreamingEnabled: "true"
+  logBatchSize: "10"
+  logBatchFlushInterval: "0.2"
+
+openbao:
+  addr: ""
+  authMethod: "kubernetes"
+  k8sAuthPath: "kubernetes"
+  k8sRole: "workflow-runner"
+
+pushgateway:
+  url: ""
+
+# Pod scheduling — target specific node pools or work around taints
+nodeSelector: {}
+# Example:
+#   nodeSelector:
+#     cloud.google.com/gke-nodepool: runners
+
+tolerations: []
+# Example:
+#   tolerations:
+#     - key: "dedicated"
+#       operator: "Equal"
+#       value: "runners"
+#       effect: "NoSchedule"
+
+affinity: {}
+
+# Annotations and labels applied to each runner Pod
+podAnnotations: {}
+# Example (Datadog tracing, Linkerd mesh, etc.):
+#   podAnnotations:
+#     ad.datadoghq.com/worker.logs: '[{"source":"bentra","service":"runner"}]'
+
+podLabels: {}
+
+# Extra environment variables injected into the runner container
+# Useful for custom CA bundles, proxy settings, tool overrides, etc.
+extraEnv: []
+# Example:
+#   extraEnv:
+#     - name: HTTP_PROXY
+#       value: "http://proxy.corp.example.com:3128"
+#     - name: CUSTOM_TOOL_PATH
+#       value: "/usr/local/bin/mytool"
+
+# Extra volume mounts for the runner container (e.g. corporate CA bundle)
+extraVolumeMounts: []
+# Example:
+#   extraVolumeMounts:
+#     - name: ca-bundle
+#       mountPath: /etc/ssl/certs/corporate-ca.crt
+#       subPath: ca.crt
+#       readOnly: true
+
+# Extra volumes to attach to the Pod (paired with extraVolumeMounts)
+extraVolumes: []
+# Example:
+#   extraVolumes:
+#     - name: ca-bundle
+#       configMap:
+#         name: corporate-ca-bundle

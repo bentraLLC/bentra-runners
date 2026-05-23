@@ -1,0 +1,1377 @@
+#!/usr/bin/env python
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import shutil
+import time
+import logging
+import sys
+import uuid
+import argparse
+from datetime import datetime
+from pathlib import Path
+from git import Repo
+import yaml
+
+import requests
+
+from openbao_auth import ensure_openbao_token_in_env, fetch_variable_collection_secrets
+from vcs_credentials_client import VCSCredentialsClient
+
+# Exit codes for ephemeral mode
+EXIT_SUCCESS = 0
+EXIT_JOB_FAILURE = 1
+EXIT_INFRASTRUCTURE = 2
+EXIT_NO_MESSAGE = 3
+
+# Configure logging
+logging.basicConfig(
+    level=os.environ.get('LOG_LEVEL', 'INFO'),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# Configuration from environment variables
+BENTRA_API_URL = os.environ.get('BENTRA_API_URL', '').rstrip('/')
+BENTRA_RUNNER_TOKEN = os.environ.get('BENTRA_RUNNER_TOKEN', '')
+EXECUTION_TIMEOUT = int(os.environ.get('EXECUTION_TIMEOUT', 1800))  # 30 minutes
+STEP_TIMEOUT = int(os.environ.get('STEP_TIMEOUT', 300))  # 5 minutes
+
+# Log streaming configuration
+LOG_BATCH_SIZE = int(os.environ.get('LOG_BATCH_SIZE', 10))
+LOG_BATCH_FLUSH_INTERVAL = float(os.environ.get('LOG_BATCH_FLUSH_INTERVAL', 0.2))
+LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() == 'true'
+
+__version__ = os.getenv("RUNNER_VERSION", "dev")
+
+RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
+
+
+def _report_health(status: str, mode: str = "continuous", job_id: str | None = None) -> None:
+    """Report runner presence to Bentra control plane. Best-effort — never blocks execution."""
+    if not BENTRA_API_URL or not BENTRA_RUNNER_TOKEN:
+        return
+    try:
+        requests.post(
+            f"{BENTRA_API_URL}/api/runner/health/",
+            json={
+                "instance_id": RUNNER_INSTANCE_ID,
+                "version": __version__,
+                "mode": mode,
+                "status": status,
+                "job_id": str(job_id) if job_id else None,
+            },
+            headers={"Authorization": f"Bearer {BENTRA_RUNNER_TOKEN}"},
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+class StructuredLogger:
+    """JSON structured logger for audit and observability"""
+
+    def __init__(self, name, execution_id=None, workflow_id=None, request_id=None, deployment_id=None):
+        self.logger = logging.getLogger(name)
+        self.execution_id = execution_id
+        self.workflow_id = workflow_id
+        self.request_id = request_id
+        self.deployment_id = deployment_id
+        self.correlation_id = str(uuid.uuid4())
+
+    def _format_log(self, level, message, extra=None):
+        """Format log as JSON structure"""
+        log_entry = {
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "level": level,
+            "message": message,
+            "logger": self.logger.name,
+            "correlation_id": self.correlation_id,
+        }
+
+        # Add execution context
+        if self.execution_id:
+            log_entry["execution_id"] = str(self.execution_id)
+        if self.workflow_id:
+            log_entry["workflow_id"] = str(self.workflow_id)
+        if self.request_id:
+            log_entry["request_id"] = str(self.request_id)
+        if self.deployment_id:
+            log_entry["deployment_id"] = str(self.deployment_id)
+
+        # Add extra fields
+        if extra:
+            log_entry.update(extra)
+
+        return json.dumps(log_entry)
+
+    def info(self, message, **extra):
+        self.logger.info(self._format_log("INFO", message, extra))
+
+    def warning(self, message, **extra):
+        self.logger.warning(self._format_log("WARNING", message, extra))
+
+    def error(self, message, **extra):
+        self.logger.error(self._format_log("ERROR", message, extra))
+
+    def debug(self, message, **extra):
+        self.logger.debug(self._format_log("DEBUG", message, extra))
+
+    def audit(self, action, **extra):
+        """Log audit event"""
+        audit_entry = {
+            "event_type": "audit",
+            "action": action,
+            **extra
+        }
+        self.logger.info(self._format_log("AUDIT", f"Audit: {action}", audit_entry))
+
+    def security_audit(self, event, **extra):
+        """Log security-relevant event"""
+        security_entry = {
+            "event_type": "security_audit",
+            "security_event": event,
+            **extra
+        }
+        self.logger.warning(self._format_log("SECURITY", f"Security: {event}", security_entry))
+
+
+class ToolVersionManager:
+    """Manages tool version switching using version managers (tfenv, tofuenv)"""
+
+    def __init__(self):
+        self.tfenv_path = "/opt/tfenv/bin/tfenv"
+        self.tofuenv_path = "/opt/tofuenv/bin/tofuenv"
+        self.current_terraform_version = None
+        self.current_opentofu_version = None
+
+    def set_terraform_version(self, version):
+        """
+        Set Terraform version using tfenv
+
+        Args:
+            version: Terraform version string (e.g., "1.5.6", "latest")
+
+        Returns:
+            bool: True if successful, False otherwise
+        """
+        if not version:
+            logger.info("No Terraform version specified, using default")
+            return True
+
+        try:
+            logger.info(f"Setting Terraform version to {version}")
+
+            # Check if version is installed
+            result = subprocess.run(
+                [self.tfenv_path, "list"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            if version not in result.stdout:
+                logger.info(f"Installing Terraform {version}")
+                install_result = subprocess.run(
+                    [self.tfenv_path, "install", version],
+                    capture_output=True,
+                    text=True,
+                    timeout=120  # 2 minutes for installation
+                )
+
+                if install_result.returncode != 0:
+                    logger.error(f"Failed to install Terraform {version}: {install_result.stderr}")
+                    return False
+
+            # Switch to version
+            use_result = subprocess.run(
+                [self.tfenv_path, "use", version],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            if use_result.returncode != 0:
+                logger.error(f"Failed to switch to Terraform {version}: {use_result.stderr}")
+                return False
+
+            self.current_terraform_version = version
+            logger.info(f"Successfully set Terraform version to {version}")
+            return True
+
+        except subprocess.TimeoutExpired:
+            logger.error(f"Timeout setting Terraform version to {version}")
+            return False
+        except Exception as e:
+            logger.exception(f"Error setting Terraform version: {e}")
+            return False
+
+    def set_opentofu_version(self, version):
+        """
+        Set OpenTofu version using tofuenv
+
+        Args:
+            version: OpenTofu version string (e.g., "1.7.0", "latest")
+
+        Returns:
+            bool: True if successful, False otherwise
+        """
+        if not version:
+            logger.info("No OpenTofu version specified, using default")
+            return True
+
+        try:
+            logger.info(f"Setting OpenTofu version to {version}")
+
+            # Check if version is installed
+            result = subprocess.run(
+                [self.tofuenv_path, "list"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            if version not in result.stdout:
+                logger.info(f"Installing OpenTofu {version}")
+                install_result = subprocess.run(
+                    [self.tofuenv_path, "install", version],
+                    capture_output=True,
+                    text=True,
+                    timeout=120
+                )
+
+                if install_result.returncode != 0:
+                    logger.error(f"Failed to install OpenTofu {version}: {install_result.stderr}")
+                    return False
+
+            # Switch to version
+            use_result = subprocess.run(
+                [self.tofuenv_path, "use", version],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            if use_result.returncode != 0:
+                logger.error(f"Failed to switch to OpenTofu {version}: {use_result.stderr}")
+                return False
+
+            self.current_opentofu_version = version
+            logger.info(f"Successfully set OpenTofu version to {version}")
+            return True
+
+        except subprocess.TimeoutExpired:
+            logger.error(f"Timeout setting OpenTofu version to {version}")
+            return False
+        except Exception as e:
+            logger.exception(f"Error setting OpenTofu version: {e}")
+            return False
+
+    def get_current_versions(self):
+        """Get currently active tool versions"""
+        versions = {}
+
+        try:
+            # Get Terraform version
+            tf_result = subprocess.run(
+                ["terraform", "version", "-json"],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            if tf_result.returncode == 0:
+                import json
+                tf_data = json.loads(tf_result.stdout)
+                versions["terraform"] = tf_data.get("terraform_version")
+        except:
+            pass
+
+        try:
+            # Get OpenTofu version
+            tofu_result = subprocess.run(
+                ["tofu", "version", "-json"],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            if tofu_result.returncode == 0:
+                import json
+                tofu_data = json.loads(tofu_result.stdout)
+                versions["opentofu"] = tofu_data.get("terraform_version")
+        except:
+            pass
+
+        return versions
+
+
+class RetryPolicy:
+    """Manages retry logic for workflow executions"""
+
+    DEFAULT_POLICY = {
+        "max_attempts": 1,
+        "backoff_type": "exponential",
+        "initial_delay_seconds": 5,
+        "max_delay_seconds": 60,
+        "retry_on_timeout": False,
+        "retryable_exit_codes": []
+    }
+
+    def __init__(self, workflow_config=None, step_config=None):
+        """
+        Initialize retry policy from workflow and step configuration
+
+        Args:
+            workflow_config: Workflow-level retry configuration
+            step_config: Step-level retry configuration (overrides workflow)
+        """
+        # Start with defaults
+        self.policy = self.DEFAULT_POLICY.copy()
+
+        # Apply workflow-level config
+        if workflow_config and "retry" in workflow_config:
+            self.policy.update(workflow_config["retry"])
+
+        # Apply step-level config (highest priority)
+        if step_config and "retry" in step_config:
+            self.policy.update(step_config["retry"])
+
+    def should_retry(self, attempt_number, exit_code, is_timeout):
+        """
+        Determine if an execution should be retried
+
+        Args:
+            attempt_number: Current attempt number (1-indexed)
+            exit_code: Exit code from failed execution
+            is_timeout: Whether the failure was due to timeout
+
+        Returns:
+            bool: True if should retry, False otherwise
+        """
+        # Check if we've exceeded max attempts
+        if attempt_number >= self.policy["max_attempts"]:
+            logger.info(f"Max retry attempts ({self.policy['max_attempts']}) reached")
+            return False
+
+        # Check timeout retry policy
+        if is_timeout:
+            should_retry = self.policy.get("retry_on_timeout", False)
+            logger.info(f"Timeout failure, retry_on_timeout={should_retry}")
+            return should_retry
+
+        # Check exit code whitelist (if specified)
+        retryable_codes = self.policy.get("retryable_exit_codes", [])
+        if retryable_codes:
+            should_retry = exit_code in retryable_codes
+            logger.info(f"Exit code {exit_code}, retryable_codes={retryable_codes}, retry={should_retry}")
+            return should_retry
+
+        # Default: retry on any non-zero exit code
+        return exit_code != 0
+
+    def calculate_delay(self, attempt_number):
+        """
+        Calculate delay before next retry attempt
+
+        Args:
+            attempt_number: Current attempt number (1-indexed)
+
+        Returns:
+            int: Delay in seconds
+        """
+        initial_delay = self.policy["initial_delay_seconds"]
+        max_delay = self.policy["max_delay_seconds"]
+        backoff_type = self.policy["backoff_type"]
+
+        if backoff_type == "fixed":
+            return initial_delay
+
+        elif backoff_type == "exponential":
+            # Exponential backoff: delay = initial * (2 ^ (attempt - 1))
+            delay = initial_delay * (2 ** (attempt_number - 1))
+            return min(delay, max_delay)
+
+        else:
+            logger.warning(f"Unknown backoff type '{backoff_type}', using fixed delay")
+            return initial_delay
+
+
+class LogPublisher:
+    """Publishes real-time log lines to Bentra API for live streaming.
+
+    Uses a background thread to flush batched log lines via HTTP POST.
+    Best-effort: if the connection fails, all operations become no-ops and
+    workflow execution continues unaffected.
+    """
+
+    def __init__(self, api_url: str, job_id: str, headers: dict, attempt: int = 1):
+        import queue as queue_mod
+        import threading
+
+        self._api_url = api_url
+        self._job_id = job_id
+        self._headers = headers
+        self._attempt = attempt
+        self._failed = False
+        self._closed = False
+        self._seq = 0
+        self._total_lines = 0
+        self._queue = queue_mod.Queue()
+        self._lock = threading.Lock()
+
+        try:
+            resp = requests.post(
+                f"{self._api_url}/api/v1/runner/runs/{self._job_id}/logs/",
+                json={"type": "stream_start", "attempt": attempt},
+                headers=self._headers,
+                timeout=15,
+            )
+            resp.raise_for_status()
+        except Exception:
+            logger.warning("LogPublisher: failed to send stream_start — log streaming disabled")
+            self._failed = True
+            return
+
+        # Start background flush thread
+        self._stop_event = threading.Event()
+        self._flush_thread = threading.Thread(target=self._flush_loop, daemon=True)
+        self._flush_thread.start()
+
+    def publish_line(self, step_name: str, stream: str, content: str) -> None:
+        """Enqueue a log line for batched publishing. Thread-safe."""
+        if self._failed or self._closed:
+            return
+        with self._lock:
+            seq = self._seq
+            self._seq += 1
+        self._queue.put({
+            "seq": seq,
+            "step_name": step_name,
+            "stream": stream,
+            "content": content,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        })
+
+    def _flush_loop(self) -> None:
+        """Background thread: drain queue and publish batches."""
+        while not self._stop_event.is_set():
+            self._stop_event.wait(timeout=LOG_BATCH_FLUSH_INTERVAL)
+            self._flush_batch()
+
+    def _flush_batch(self) -> None:
+        """Drain up to LOG_BATCH_SIZE lines and publish as one message."""
+        import queue as queue_mod
+
+        lines = []
+        try:
+            while len(lines) < LOG_BATCH_SIZE:
+                try:
+                    lines.append(self._queue.get_nowait())
+                except queue_mod.Empty:
+                    break
+
+            if not lines:
+                return
+
+            self._total_lines += len(lines)
+            resp = requests.post(
+                f"{self._api_url}/api/v1/runner/runs/{self._job_id}/logs/",
+                json={"type": "log_batch", "lines": lines},
+                headers=self._headers,
+                timeout=15,
+            )
+            resp.raise_for_status()
+        except Exception:
+            logger.debug("LogPublisher: failed to publish log batch")
+
+    def close(self, status: str = "success") -> None:
+        """Stop flush thread, drain remaining lines, publish stream_end."""
+        if self._failed or self._closed:
+            return
+        self._closed = True
+
+        # Stop the flush thread
+        self._stop_event.set()
+        self._flush_thread.join(timeout=5)
+
+        # Drain any remaining lines
+        try:
+            self._flush_batch()
+
+            # Publish stream_end sentinel
+            resp = requests.post(
+                f"{self._api_url}/api/v1/runner/runs/{self._job_id}/logs/",
+                json={"type": "stream_end", "status": status},
+                headers=self._headers,
+                timeout=15,
+            )
+            resp.raise_for_status()
+        except Exception:
+            logger.debug("LogPublisher: failed to publish stream_end")
+
+
+class WorkflowExecutor:
+    """Handles execution of workflow steps"""
+
+    def __init__(self, workspace_dir, form_data, workflow_config=None, timeout=EXECUTION_TIMEOUT, execution_id=None, workflow_id=None, openbao_secrets=None, log_publisher=None):
+        self.workspace_dir = Path(workspace_dir)
+        self.form_data = form_data
+        self.workflow_config = workflow_config or {}
+        self.timeout = timeout
+        self.start_time = None
+        self.tool_manager = ToolVersionManager()
+        self.execution_id = execution_id
+        self.workflow_id = workflow_id
+        self.openbao_secrets = openbao_secrets or {}
+        self.log_publisher = log_publisher
+
+        # Initialize structured logger with execution context
+        self.logger = StructuredLogger(
+            name="WorkflowExecutor",
+            execution_id=execution_id,
+            workflow_id=workflow_id
+        )
+
+    def _prepare_environment(self):
+        """Prepare environment variables from form data"""
+        env = os.environ.copy()
+
+        # Inject BENTO_ system vars
+        env['BENTO_EXECUTION_ID'] = str(self.execution_id or '')
+        env['BENTO_WORKFLOW_ID'] = str(self.workflow_id or '')
+
+        # Flatten form_data to UPPER_SNAKE_CASE env vars
+        for key, value in self.form_data.items():
+            env_key = key.upper()
+            if isinstance(value, list):
+                # Multi-select / checkboxes → comma-joined string
+                env[env_key] = ','.join(str(v) for v in value)
+            elif isinstance(value, dict):
+                # Legacy format (pre-normalization) → extract true keys
+                env[env_key] = ','.join(k for k, v in value.items() if v is True)
+            elif isinstance(value, bool):
+                env[env_key] = 'true' if value else 'false'
+            else:
+                env[env_key] = str(value)
+
+        # OpenBao secrets override form_data (higher priority)
+        for key, value in self.openbao_secrets.items():
+            env[key] = str(value)  # already uppercased
+
+        return env
+
+    def _write_bento_files(self, env):
+        """Write bento.env and bento_inputs.json to workspace for user automation."""
+        import json as _json
+
+        bento_keys = {k for k in env if k.startswith('BENTO_')}
+        form_keys = {k.upper() for k in self.form_data}
+
+        # bento.env — sourceable bash file
+        lines = ['# Bento form inputs']
+        for key in sorted(form_keys):
+            value = env.get(key, '')
+            escaped = value.replace('"', '\\"')
+            lines.append(f'{key}="{escaped}"')
+        lines.append('')
+        lines.append('# Bento system')
+        for key in sorted(bento_keys):
+            value = env.get(key, '')
+            escaped = value.replace('"', '\\"')
+            lines.append(f'{key}="{escaped}"')
+        lines.append('')
+
+        env_path = self.workspace_dir / 'bento.env'
+        env_path.write_text('\n'.join(lines))
+
+        # bento_inputs.json — normalized form_data as typed JSON
+        json_path = self.workspace_dir / 'bento_inputs.json'
+        json_path.write_text(_json.dumps(self.form_data, indent=2))
+
+    def setup_workflow_tools(self):
+        """Setup tool versions specified in workflow YAML"""
+        tools_config = self.workflow_config.get("tools", {})
+
+        results = {
+            "terraform": None,
+            "opentofu": None,
+            "errors": []
+        }
+
+        self.logger.audit("configure_tools", tools_config=tools_config)
+
+        # Set Terraform version if specified
+        if "terraform_version" in tools_config:
+            version = tools_config["terraform_version"]
+            success = self.tool_manager.set_terraform_version(version)
+            if success:
+                results["terraform"] = version
+                self.logger.audit("tool_version_set", tool="terraform", version=version)
+            else:
+                error_msg = f"Failed to set Terraform version {version}"
+                results["errors"].append(error_msg)
+                self.logger.error(f"Tool setup failed: {error_msg}")
+
+        # Set OpenTofu version if specified
+        if "opentofu_version" in tools_config:
+            version = tools_config["opentofu_version"]
+            success = self.tool_manager.set_opentofu_version(version)
+            if success:
+                results["opentofu"] = version
+                self.logger.audit("tool_version_set", tool="opentofu", version=version)
+            else:
+                error_msg = f"Failed to set OpenTofu version {version}"
+                results["errors"].append(error_msg)
+                self.logger.error(f"Tool setup failed: {error_msg}")
+
+        return results
+
+    @staticmethod
+    def _stream_pipe(pipe, log_fn, lines_out, publish_fn=None):
+        """Read lines from a pipe, log each in real time, and accumulate."""
+        for line in pipe:
+            stripped = line.rstrip('\n')
+            log_fn(stripped)
+            lines_out.append(line)
+            if publish_fn is not None:
+                try:
+                    publish_fn(stripped)
+                except Exception:
+                    pass  # best-effort
+        pipe.close()
+
+    def execute_step(self, step_name, step_command, step_config=None, step_timeout=STEP_TIMEOUT):
+        """Execute a single workflow step with optional per-step tool configuration"""
+        import hashlib
+        import threading
+
+        logger.info(f"Executing step: {step_name}")
+
+        # Handle per-step tool versions
+        if step_config and "tools" in step_config:
+            if "terraform_version" in step_config["tools"]:
+                self.tool_manager.set_terraform_version(step_config["tools"]["terraform_version"])
+                self.logger.audit("tool_version_set", tool="terraform", version=step_config["tools"]["terraform_version"], scope="step")
+            if "opentofu_version" in step_config["tools"]:
+                self.tool_manager.set_opentofu_version(step_config["tools"]["opentofu_version"])
+                self.logger.audit("tool_version_set", tool="opentofu", version=step_config["tools"]["opentofu_version"], scope="step")
+
+        step_result = {
+            "name": step_name,
+            "status": "success",
+            "started_at": datetime.now().isoformat(),
+            "completed_at": None,
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "tool_versions": self.tool_manager.get_current_versions()
+        }
+
+        step_start_time = time.time()
+
+        # Audit log command execution (hash only for security)
+        command_hash = hashlib.sha256(step_command.encode()).hexdigest()[:16]
+        self.logger.audit(
+            "step_start",
+            step=step_name,
+            command_hash=command_hash,
+            timeout_seconds=step_timeout
+        )
+
+        try:
+            env = self._prepare_environment()
+            self._write_bento_files(env)
+
+            # Execute command as bash script
+            process = subprocess.Popen(
+                ['bash', '-c', step_command],
+                cwd=self.workspace_dir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True
+            )
+
+            # Stream stdout/stderr in real time via reader threads
+            stdout_lines = []
+            stderr_lines = []
+
+            # Build publish callbacks for log streaming
+            stdout_publish = None
+            stderr_publish = None
+            if self.log_publisher:
+                stdout_publish = lambda line, _sn=step_name: self.log_publisher.publish_line(_sn, 'stdout', line)
+                stderr_publish = lambda line, _sn=step_name: self.log_publisher.publish_line(_sn, 'stderr', line)
+
+            stdout_thread = threading.Thread(
+                target=self._stream_pipe,
+                args=(process.stdout, lambda line: logger.info(f"[{step_name}] {line}"), stdout_lines, stdout_publish),
+                daemon=True,
+            )
+            stderr_thread = threading.Thread(
+                target=self._stream_pipe,
+                args=(process.stderr, lambda line: logger.warning(f"[{step_name}] {line}"), stderr_lines, stderr_publish),
+                daemon=True,
+            )
+            stdout_thread.start()
+            stderr_thread.start()
+
+            try:
+                process.wait(timeout=step_timeout)
+                # Wait for reader threads to drain remaining output
+                stdout_thread.join(timeout=5)
+                stderr_thread.join(timeout=5)
+
+                stdout = "".join(stdout_lines)
+                stderr = "".join(stderr_lines)
+
+                step_result["exit_code"] = process.returncode
+                step_result["stdout"] = stdout[:10000]  # Limit to 10KB
+                step_result["stderr"] = stderr[:10000]
+
+                if process.returncode != 0:
+                    step_result["status"] = "failed"
+                    logger.error(f"Step '{step_name}' failed with exit code {process.returncode}")
+
+                    # Audit log step failure
+                    self.logger.audit(
+                        "step_failed",
+                        step=step_name,
+                        exit_code=process.returncode,
+                        duration_seconds=time.time() - step_start_time
+                    )
+                else:
+                    logger.info(f"Step '{step_name}' completed successfully")
+
+                    # Audit log step success
+                    self.logger.audit(
+                        "step_success",
+                        step=step_name,
+                        exit_code=0,
+                        duration_seconds=time.time() - step_start_time
+                    )
+
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout_thread.join(timeout=5)
+                stderr_thread.join(timeout=5)
+                stdout = "".join(stdout_lines)
+                stderr = "".join(stderr_lines)
+                step_result["status"] = "timeout"
+                step_result["exit_code"] = -1
+                step_result["stdout"] = stdout[:10000]
+                step_result["stderr"] = (stderr[:10000]) + "\n\nStep timeout exceeded"
+                logger.error(f"Step '{step_name}' timed out after {step_timeout} seconds")
+
+                # Audit log step timeout
+                self.logger.audit(
+                    "step_timeout",
+                    step=step_name,
+                    timeout_seconds=step_timeout,
+                    duration_seconds=time.time() - step_start_time
+                )
+
+        except Exception as e:
+            step_result["status"] = "failed"
+            step_result["exit_code"] = -1
+            step_result["stderr"] = f"Exception during execution: {str(e)}"
+            logger.exception(f"Exception executing step '{step_name}'")
+
+            # Audit log step exception
+            self.logger.audit(
+                "step_exception",
+                step=step_name,
+                error=str(e),
+                duration_seconds=time.time() - step_start_time
+            )
+
+        step_result["completed_at"] = datetime.now().isoformat()
+        return step_result
+
+    def install_dependencies(self):
+        """Install Python and Node.js dependencies if requirements files exist"""
+        results = []
+
+        # Install Python dependencies
+        requirements_file = Path(self.workspace_dir) / "requirements.txt"
+        if requirements_file.exists():
+            logger.info("Installing Python dependencies from requirements.txt")
+            result = self.execute_step(
+                "Install Python dependencies",
+                "pip install --no-cache-dir -r requirements.txt"
+            )
+            results.append(result)
+            if result["status"] != "success":
+                return results  # Stop if pip install fails
+
+        # Install Node.js dependencies
+        package_json = Path(self.workspace_dir) / "package.json"
+        if package_json.exists():
+            logger.info("Installing Node.js dependencies from package.json")
+            result = self.execute_step(
+                "Install Node.js dependencies",
+                "npm install --production"
+            )
+            results.append(result)
+            if result["status"] != "success":
+                return results  # Stop if npm install fails
+
+        return results
+
+
+class WorkflowRunner:
+    """Main workflow runner that processes jobs from Bentra API"""
+
+    def __init__(self):
+        # Track job outcome for ephemeral mode
+        self.last_job_success = None
+
+        # Setup HTTP session with bearer token auth
+        self._session = requests.Session()
+        self._session.headers["Authorization"] = f"Bearer {BENTRA_RUNNER_TOKEN}"
+
+        self.vcs_credentials_client = VCSCredentialsClient(
+            api_url=BENTRA_API_URL,
+            session=self._session,
+        )
+
+    @staticmethod
+    def _sanitize_secret(value, secret):
+        if not secret:
+            return value
+        return str(value).replace(secret, "***")
+
+    def clone_repository(self, repo_url, branch, token, target_dir, execution_logger=None):
+        """Clone GitHub repository with retry logic"""
+        max_retries = 3
+        retry_delay = 2
+
+        # Add token to URL for authentication (works for PAT and GitHub App installation tokens)
+        if token and 'github.com' in repo_url:
+            repo_url = repo_url.replace('https://github.com/', f'https://x-access-token:{token}@github.com/')
+
+        clone_start_time = time.time()
+
+        sanitized_repo_url = self._sanitize_secret(repo_url, token)
+        if execution_logger:
+            execution_logger.audit("git_clone_start", repo_url=sanitized_repo_url, branch=branch)
+
+        for attempt in range(max_retries):
+            try:
+                logger.info(f"Cloning repository {sanitized_repo_url} (attempt {attempt + 1}/{max_retries})")
+                Repo.clone_from(repo_url, target_dir, branch=branch, depth=1)
+                logger.info("Repository cloned successfully")
+
+                clone_duration = time.time() - clone_start_time
+
+                if execution_logger:
+                    execution_logger.audit("git_clone_success", duration_seconds=clone_duration)
+
+                return True
+            except Exception as e:
+                logger.error(
+                    "Failed to clone repository (attempt %s): %s",
+                    attempt + 1,
+                    self._sanitize_secret(e, token),
+                )
+                if attempt < max_retries - 1:
+                    time.sleep(retry_delay * (2 ** attempt))  # Exponential backoff
+                else:
+                    clone_duration = time.time() - clone_start_time
+
+                    if execution_logger:
+                        execution_logger.audit(
+                            "git_clone_failed",
+                            error=self._sanitize_secret(e, token),
+                            duration_seconds=clone_duration
+                        )
+
+                    return False
+
+        return False
+
+    def load_workflow(self, workspace_dir, workflow_file_path):
+        """Load and parse workflow YAML file"""
+        try:
+            workflow_path = Path(workspace_dir) / workflow_file_path
+            if not workflow_path.exists():
+                logger.error(f"Workflow file not found: {workflow_file_path}")
+                return None
+
+            with open(workflow_path, 'r') as f:
+                workflow = yaml.safe_load(f)
+
+            logger.info(f"Loaded workflow: {workflow.get('name', 'Unnamed')}")
+            return workflow
+        except Exception as e:
+            logger.exception(f"Failed to parse workflow YAML: {e}")
+            return None
+
+    def post_completion(self, job_id: str, result: dict) -> None:
+        """Post job completion result to Bentra API."""
+        payload = {
+            "deployment_id": result["deployment_id"],
+            "status": result["status"],
+            "steps": result["steps"],
+            "error": result.get("error", ""),
+            "started_at": result["started_at"],
+            "completed_at": result["completed_at"],
+            "runner_version": __version__,
+        }
+        try:
+            resp = self._session.post(
+                f"{BENTRA_API_URL}/api/v1/runner/runs/{job_id}/complete/",
+                json=payload,
+                timeout=30,
+            )
+            resp.raise_for_status()
+            logger.info(f"Posted completion for job {job_id}")
+        except Exception as e:
+            logger.error(f"Failed to post completion: {e}")
+
+    def process_job(self, job: dict) -> None:
+        """Process workflow job"""
+        workspace_dir = None
+        log_publisher = None
+        # Use .get() for all job fields to avoid KeyError on malformed API responses
+        result = {
+            "execution_id": job.get("execution_id"),
+            "request_id": None,
+            "deployment_id": job.get("deployment_id"),
+            "workflow_id": job.get("workflow_id"),
+            "workflow_slug": job.get("workflow_slug"),
+            "status": "failed",
+            "started_at": datetime.now().isoformat(),
+            "completed_at": None,
+            "steps": [],
+            "error": "",
+            "submitted_by": {},
+            "approved_by": {},
+            "timestamps": {},
+            "workflow_metadata": {}
+        }
+
+        try:
+            job_id = job["job_id"]
+            logger.info(f"Processing job: {job_id}")
+
+            # Create structured logger for this execution
+            execution_logger = StructuredLogger(
+                name="WorkflowRunner",
+                execution_id=result["execution_id"],
+                workflow_id=result["workflow_id"],
+                request_id=result["request_id"],
+                deployment_id=result["deployment_id"]
+            )
+
+            # Create log publisher for real-time streaming
+            if LOG_STREAMING_ENABLED:
+                log_publisher = LogPublisher(
+                    BENTRA_API_URL,
+                    job_id=job_id,
+                    headers=dict(self._session.headers),  # snapshot, not a live reference
+                    attempt=1,
+                )
+
+            # Audit log workflow received
+            execution_logger.audit("workflow_received", attempt_number=1)
+
+            # Create temporary workspace
+            workspace_dir = tempfile.mkdtemp(prefix="workflow_")
+            logger.info(f"Created workspace: {workspace_dir}")
+
+            # Fetch clone token via API (vcs_connector may be null for public repos)
+            clone_token = None
+            vcs_connector = job.get("vcs_connector")
+            if vcs_connector:
+                connector_id = vcs_connector.get("id")
+                auth_type = vcs_connector.get("auth_type")
+                execution_logger.audit(
+                    "vcs_credentials_fetch_start",
+                    connector_id=connector_id,
+                    auth_type=auth_type
+                )
+
+                try:
+                    clone_token = self.vcs_credentials_client.fetch_token(connector_id)
+                    execution_logger.audit(
+                        "vcs_credentials_fetch_success",
+                        connector_id=connector_id,
+                        auth_type=auth_type
+                    )
+                except Exception as e:
+                    result["error"] = (
+                        "Failed to fetch VCS credentials "
+                        f"(connector_id={connector_id}, auth_type={auth_type}): {e}"
+                    )
+                    result["status"] = "failed"
+                    execution_logger.audit(
+                        "vcs_credentials_fetch_failed",
+                        connector_id=connector_id,
+                        auth_type=auth_type,
+                        error=str(e)
+                    )
+                    return
+
+            # Clone repository
+            clone_success = self.clone_repository(
+                job["repo"]["url"],
+                job["repo"]["branch"],
+                clone_token,
+                workspace_dir,
+                execution_logger=execution_logger
+            )
+
+            if not clone_success:
+                result["error"] = "Failed to clone GitHub repository after 3 attempts"
+                result["status"] = "failed"
+                return
+
+            # Load workflow YAML
+            workflow_file_path = job.get("workflow_file_path", ".bento/WORKFLOW/workflow.yml")
+            workflow = self.load_workflow(workspace_dir, workflow_file_path)
+
+            if not workflow:
+                result["error"] = "Failed to load or parse workflow YAML file"
+                result["status"] = "failed"
+                return
+            if not isinstance(workflow, dict):
+                result["error"] = "Invalid workflow YAML format: expected top-level object"
+                result["status"] = "failed"
+                return
+
+            steps = workflow.get("steps")
+            if not isinstance(steps, list):
+                result["error"] = "Invalid workflow YAML format: 'steps' must be a list"
+                result["status"] = "failed"
+                return
+
+            # Build openbao_data from job openbao field
+            openbao_info = job.get("openbao") or {}
+            openbao_data = {
+                "mount_point": openbao_info.get("mount_point", "bento"),
+                "variable_collection_ids": openbao_info.get("variable_collection_ids", []),
+                "workflow_variables": openbao_info.get("variables", []),
+            }
+
+            # Initialize executor with full workflow config
+            executor = WorkflowExecutor(
+                workspace_dir,
+                job.get("form_data", {}),
+                workflow_config=workflow,
+                timeout=job.get("metadata", {}).get("timeout_seconds", EXECUTION_TIMEOUT),
+                execution_id=result["execution_id"],
+                workflow_id=result["workflow_id"],
+                log_publisher=log_publisher,
+            )
+
+            # Setup workflow-level tool versions
+            tool_setup_result = executor.setup_workflow_tools()
+            if tool_setup_result["errors"]:
+                result["error"] = f"Tool setup failed: {', '.join(tool_setup_result['errors'])}"
+                result["status"] = "failed"
+                result["tool_setup"] = tool_setup_result
+                result["completed_at"] = datetime.now().isoformat()
+                return
+
+            # Track tool versions in result
+            result["tool_versions"] = tool_setup_result
+
+            # Install dependencies
+            result["status"] = "running"
+            dependency_steps = executor.install_dependencies()
+            result["steps"].extend(dependency_steps)
+
+            # Check if dependency installation failed
+            openbao_secrets = {}
+            if any(step["status"] != "success" for step in dependency_steps):
+                result["error"] = "Dependency installation failed"
+                result["status"] = "failed"
+                result["completed_at"] = datetime.now().isoformat()
+            else:
+                # Ensure OpenBao token is present for workflow steps (JWT exchange if configured)
+                auth_err = ensure_openbao_token_in_env()
+                if auth_err:
+                    result["error"] = f"OpenBao auth failed: {auth_err}"
+                    result["status"] = "failed"
+                else:
+                    # Fetch variable collection secrets from OpenBao
+                    if openbao_data.get("variable_collection_ids") or openbao_data.get("workflow_variables"):
+                        secrets_err, openbao_secrets = fetch_variable_collection_secrets(openbao_data)
+                        if secrets_err:
+                            result["error"] = f"OpenBao secret fetch failed: {secrets_err}"
+                            result["status"] = "failed"
+
+                if result["status"] != "failed":
+                    # Inject fetched OpenBao secrets into executor
+                    executor.openbao_secrets = openbao_secrets
+
+                    # Execute workflow steps
+                    overall_timeout = executor.timeout
+                    start_time = time.time()
+                    executed_steps_count = 0
+
+                    for step in steps:
+                        if not isinstance(step, dict):
+                            logger.warning("Encountered invalid workflow step entry; expected object")
+                            continue
+
+                        # Check overall timeout
+                        elapsed = time.time() - start_time
+                        if elapsed > overall_timeout:
+                            result["error"] = f"Workflow execution exceeded timeout of {overall_timeout} seconds"
+                            result["status"] = "timeout"
+                            break
+
+                        step_name = step.get("name", "Unnamed step")
+                        step_command = step.get("run", "")
+
+                        if not step_command:
+                            logger.warning(f"Step '{step_name}' has no 'run' command, skipping")
+                            continue
+
+                        # Pass step config for per-step tool versions
+                        executed_steps_count += 1
+                        step_result = executor.execute_step(step_name, step_command, step_config=step)
+                        result["steps"].append(step_result)
+
+                        # Stop on first failure (fail-fast)
+                        if step_result["status"] != "success":
+                            result["error"] = f"Step '{step_name}' {step_result['status']}"
+                            result["status"] = step_result["status"]
+                            break
+
+                    if result["status"] != "failed" and result["status"] != "timeout":
+                        if executed_steps_count == 0:
+                            result["error"] = "Workflow contains no executable steps with a 'run' command"
+                            result["status"] = "failed"
+                        else:
+                            result["status"] = "success"
+
+                result["completed_at"] = datetime.now().isoformat()
+                logger.info(f"Workflow execution completed with status: {result['status']}")
+
+                if result["status"] == "success":
+                    execution_logger.audit("workflow_success", total_steps=len(result["steps"]))
+                else:
+                    execution_logger.audit(
+                        "workflow_failed",
+                        status=result["status"],
+                        error=result["error"],
+                        total_steps=len(result["steps"])
+                    )
+
+        except Exception as e:
+            logger.exception("Unexpected error during workflow execution")
+            result["error"] = f"Unexpected error: {str(e)}"
+            result["status"] = "failed"
+            result["completed_at"] = datetime.now().isoformat()
+
+        finally:
+            # Ensure completed_at is always set (early returns may skip it)
+            if result.get("completed_at") is None:
+                result["completed_at"] = datetime.now().isoformat()
+
+            # Track job outcome for ephemeral mode
+            self.last_job_success = result["status"] == "success"
+
+            # Close log publisher (flushes remaining lines, sends stream_end).
+            # Map internal statuses (e.g., "running") to the valid API values.
+            if log_publisher is not None:
+                _valid_statuses = {"success", "failed", "timeout"}
+                _stream_status = result["status"] if result["status"] in _valid_statuses else "failed"
+                try:
+                    log_publisher.close(status=_stream_status)
+                except Exception:
+                    pass
+
+            # Cleanup workspace
+            if workspace_dir and os.path.exists(workspace_dir):
+                try:
+                    shutil.rmtree(workspace_dir)
+                    logger.info(f"Cleaned up workspace: {workspace_dir}")
+                except Exception as e:
+                    logger.error(f"Failed to cleanup workspace: {e}")
+
+            # Post completion result
+            _job_id = job.get("job_id", "unknown")
+            try:
+                self.post_completion(_job_id, result)
+            except Exception as e:
+                logger.error(f"Failed to post completion: {e}")
+
+    def start_consuming(self):
+        """Start consuming jobs from Bentra API (continuous mode)"""
+        logger.info(f"Starting continuous runner, polling {BENTRA_API_URL}...")
+        _report_health("idle", mode="continuous")
+        try:
+            while True:
+                try:
+                    resp = self._session.get(
+                        f"{BENTRA_API_URL}/api/v1/runner/jobs/next/",
+                        timeout=35,
+                    )
+                    if resp.status_code == 204:
+                        _report_health("idle", mode="continuous")
+                        continue  # server already waited 30s; re-poll immediately
+                    if resp.ok:
+                        try:
+                            job = resp.json()
+                        except ValueError as e:
+                            logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
+                            time.sleep(5)
+                            continue
+                        _report_health("active", mode="continuous", job_id=job.get("deployment_id"))
+                        self.process_job(job)
+                        _report_health("idle", mode="continuous")
+                    else:
+                        logger.error(f"Unexpected status {resp.status_code}, retrying in 5s")
+                        time.sleep(5)
+                except requests.exceptions.RequestException as e:
+                    logger.error(f"Poll request failed: {e}, retrying in 5s")
+                    time.sleep(5)
+        except KeyboardInterrupt:
+            logger.info("Shutting down gracefully...")
+
+    def process_single_job(self):
+        """
+        Process exactly one job from API (ephemeral mode).
+
+        Returns:
+            int: Exit code indicating result
+                - EXIT_SUCCESS (0): Job completed successfully
+                - EXIT_JOB_FAILURE (1): Workflow execution failed
+                - EXIT_INFRASTRUCTURE (2): Infrastructure error
+                - EXIT_NO_MESSAGE (3): No message available
+        """
+        logger.info(f"Starting ephemeral runner, polling {BENTRA_API_URL}...")
+
+        try:
+            resp = self._session.get(
+                f"{BENTRA_API_URL}/api/v1/runner/jobs/next/",
+                timeout=35,
+            )
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Failed to poll for job: {e}")
+            return EXIT_INFRASTRUCTURE
+
+        if resp.status_code == 204:
+            logger.info("No job available")
+            return EXIT_NO_MESSAGE
+        if not resp.ok:
+            logger.error(f"Job poll returned {resp.status_code}")
+            return EXIT_INFRASTRUCTURE
+
+        job = resp.json()
+        _report_health("active", mode="ephemeral", job_id=job.get("deployment_id"))
+        self.process_job(job)
+        return EXIT_SUCCESS if self.last_job_success else EXIT_JOB_FAILURE
+
+
+def start_health_server(port=8080):
+    """Start health check HTTP server"""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    class HealthCheckHandler(BaseHTTPRequestHandler):
+        """HTTP handler for health checks"""
+
+        def do_GET(self):
+            """Handle GET requests"""
+            if self.path == '/health':
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+
+                health_status = {
+                    "status": "healthy",
+                    "timestamp": datetime.now().isoformat(),
+                    "version": "2.0.0"
+                }
+
+                self.wfile.write(json.dumps(health_status).encode())
+
+            elif self.path == '/ready':
+                # Readiness probe - always ready if server is running
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+
+                ready_status = {
+                    "status": "ready",
+                    "timestamp": datetime.now().isoformat()
+                }
+
+                self.wfile.write(json.dumps(ready_status).encode())
+
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            """Suppress default logging"""
+            pass
+
+    try:
+        server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
+        logger.info(f"Health check server started on port {port}")
+        server.serve_forever()
+    except Exception as e:
+        logger.error(f"Failed to start health check server: {e}")
+
+
+def parse_args():
+    """Parse command line arguments"""
+    parser = argparse.ArgumentParser(
+        description='Bento Workflow Runner - Executes workflows from Bentra API'
+    )
+    parser.add_argument(
+        '--continuous',
+        action='store_true',
+        default=False,
+        help='Run in continuous mode (long-running deployment). Default is ephemeral mode (single job).'
+    )
+    return parser.parse_args()
+
+
+def main():
+    """Main entry point"""
+    import threading
+
+    if not BENTRA_API_URL:
+        logger.error("BENTRA_API_URL is not configured")
+        sys.exit(EXIT_INFRASTRUCTURE)
+    if not BENTRA_RUNNER_TOKEN:
+        logger.error("BENTRA_RUNNER_TOKEN is not configured")
+        sys.exit(EXIT_INFRASTRUCTURE)
+
+    args = parse_args()
+
+    runner = WorkflowRunner()
+
+    if args.continuous:
+        # Continuous mode: long-running deployment with health server
+        logger.info("Starting in continuous mode (long-running deployment)")
+
+        # Start health check server in background thread
+        health_thread = threading.Thread(target=start_health_server, daemon=True)
+        health_thread.start()
+
+        # Start workflow runner (main thread) - consumes continuously
+        runner.start_consuming()
+
+    else:
+        # Ephemeral mode: process single job and exit
+        logger.info("Starting in ephemeral mode (single job)")
+
+        # Process exactly one job
+        exit_code = runner.process_single_job()
+
+        # Exit with appropriate code
+        logger.info(f"Exiting with code: {exit_code}")
+        sys.exit(exit_code)
+
+
+if __name__ == '__main__':
+    main()

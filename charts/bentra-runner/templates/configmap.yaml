@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bentra-runner.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bentra-runner.labels" . | nindent 4 }}
+data:
+  BENTRA_API_URL: {{ .Values.runner.controlPlane | quote }}
+  BENTRA_WS_URL: {{ .Values.runner.wsUrl | quote }}
+  EXECUTION_TIMEOUT: {{ .Values.config.executionTimeout | quote }}
+  STEP_TIMEOUT: {{ .Values.config.stepTimeout | quote }}
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  LOG_STREAMING_ENABLED: {{ .Values.config.logStreamingEnabled | quote }}
+  LOG_BATCH_SIZE: {{ .Values.config.logBatchSize | quote }}
+  LOG_BATCH_FLUSH_INTERVAL: {{ .Values.config.logBatchFlushInterval | quote }}
+  {{- if .Values.pushgateway.url }}
+  PUSHGATEWAY_URL: {{ .Values.pushgateway.url | quote }}
+  {{- end }}
+  {{- if .Values.openbao.addr }}
+  OPENBAO_ADDR: {{ .Values.openbao.addr | quote }}
+  OPENBAO_AUTH_METHOD: {{ .Values.openbao.authMethod | quote }}
+  OPENBAO_K8S_AUTH_PATH: {{ .Values.openbao.k8sAuthPath | quote }}
+  OPENBAO_K8S_ROLE: {{ .Values.openbao.k8sRole | quote }}
+  OPENBAO_K8S_TOKEN_FILE: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+  {{- end }}
