@@ -12,22 +12,37 @@ from worker import WorkflowRunner
 
 
 class WorkerVCSAuthTests(unittest.TestCase):
-    def _build_job(self, auth_type):
-        return {
-            "job_id": "job-1",
-            "execution_id": "exec-1",
-            "workflow_id": "wf-1",
-            "deployment_id": "deploy-1",
-            "repo": {
-                "url": "https://github.com/example/repo.git",
-                "branch": "main",
-            },
-            "workflow_file_path": ".bento/WORKFLOW/workflow.yml",
-            "vcs_connector": {
+    def _build_job(self, auth_type, vcs_connector_override=...):
+        vcs_connector = (
+            {
                 "id": "connector-1",
                 "vcs_type": "github",
                 "auth_type": auth_type,
+                "owner": "example-org",
+                "client_id": None,
+            }
+            if vcs_connector_override is ...
+            else vcs_connector_override
+        )
+        return {
+            "job_id": "job-1",
+            "organization_id": "org-1",
+            "deployment_id": "deploy-1",
+            "execution_id": "exec-1",
+            "workflow_id": "wf-1",
+            "workflow_slug": "my-workflow",
+            "workflow_type": "generic",
+            "runner_pool_id": None,
+            "queued_at": "2026-01-01T00:00:00Z",
+            "repo": {
+                "url": "https://github.com/example/repo.git",
+                "branch": "main",
+                "working_directory": "",
             },
+            "vcs_connector": vcs_connector,
+            "workflow_file_path": ".bento/workflow/workflow.yml",
+            "openbao": {"mount_point": "bento", "variable_collection_ids": [], "variables": []},
+            "form_data": {},
         }
 
     def _make_mock_executor(self, step_result=None):
@@ -196,6 +211,75 @@ class WorkerVCSAuthTests(unittest.TestCase):
         posted_result = runner.post_completion.call_args.args[1]
         self.assertEqual(posted_result["status"], "success")
         self.assertEqual(len(posted_result["steps"]), 1)
+
+    def test_public_repo_skips_vcs_credentials_fetch(self):
+        runner = WorkflowRunner()
+        runner.post_completion = MagicMock()
+        runner.vcs_credentials_client.fetch_token = MagicMock()
+        runner.clone_repository = MagicMock(return_value=True)
+        runner.load_workflow = MagicMock(
+            return_value={"steps": [{"name": "Init", "run": "echo hello"}]}
+        )
+
+        fake_step_result = {
+            "name": "Init",
+            "status": "success",
+            "started_at": "2026-01-01T00:00:00",
+            "completed_at": "2026-01-01T00:00:01",
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "tool_versions": {},
+        }
+
+        job = self._build_job(auth_type=None, vcs_connector_override=None)
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor") as mock_executor_class,
+            patch("worker.ensure_openbao_token_in_env", return_value=None),
+        ):
+            mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
+            runner.process_job(job)
+
+        runner.vcs_credentials_client.fetch_token.assert_not_called()
+        runner.clone_repository.assert_called_once()
+        clone_call = runner.clone_repository.call_args
+        self.assertIsNone(clone_call.args[2])
+
+    def test_post_completion_includes_required_fields(self):
+        runner = WorkflowRunner()
+        runner.post_completion = MagicMock()
+        runner.vcs_credentials_client.fetch_token = MagicMock(return_value="token-123")
+        runner.clone_repository = MagicMock(return_value=True)
+        runner.load_workflow = MagicMock(
+            return_value={"steps": [{"name": "Deploy", "run": "tofu apply"}]}
+        )
+
+        fake_step_result = {
+            "name": "Deploy",
+            "status": "success",
+            "started_at": "2026-01-01T00:00:00",
+            "completed_at": "2026-01-01T00:00:05",
+            "exit_code": 0,
+            "stdout": "Apply complete!",
+            "stderr": "",
+            "tool_versions": {},
+        }
+
+        job = self._build_job("pat")
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor") as mock_executor_class,
+            patch("worker.ensure_openbao_token_in_env", return_value=None),
+        ):
+            mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
+            runner.process_job(job)
+
+        posted_result = runner.post_completion.call_args.args[1]
+        for field in ("deployment_id", "status", "steps", "error", "started_at", "completed_at"):
+            self.assertIn(field, posted_result, msg=f"Missing required field: {field}")
+        self.assertEqual(posted_result["deployment_id"], "deploy-1")
+        self.assertEqual(posted_result["status"], "success")
 
 
 if __name__ == "__main__":

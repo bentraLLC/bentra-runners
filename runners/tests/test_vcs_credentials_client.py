@@ -40,6 +40,25 @@ class VCSCredentialsClientTests(unittest.TestCase):
             client.fetch_token("connector-abc")
         self.assertIn("missing token string", str(ctx.exception))
 
+    def test_fetch_token_returns_token_on_success(self):
+        client, session = self._make_client()
+        session.get.return_value = self._make_ok_response(
+            {"ok": True, "token": "ghp_abc123", "auth_type": "pat"}
+        )
+        token = client.fetch_token("connector-abc")
+        self.assertEqual(token, "ghp_abc123")
+
+    def test_upstream_failure_raises_clear_error(self):
+        client, session = self._make_client()
+        resp = MagicMock()
+        resp.status_code = 502
+        resp.json.return_value = {"error": "upstream failed"}
+        resp.headers = {"content-type": "application/json"}
+        session.get.return_value = resp
+        with self.assertRaises(RuntimeError) as ctx:
+            client.fetch_token("connector-abc")
+        self.assertIn("upstream", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
