@@ -8,6 +8,7 @@ import shutil
 import time
 import logging
 import sys
+import threading
 import uuid
 import argparse
 from datetime import datetime
@@ -36,6 +37,8 @@ logger = logging.getLogger(__name__)
 # Configuration from environment variables
 BENTRA_API_URL = os.environ.get('BENTRA_API_URL', '').rstrip('/')
 BENTRA_RUNNER_TOKEN = os.environ.get('BENTRA_RUNNER_TOKEN', '')
+_tls_verify_raw = os.environ.get('BENTRA_TLS_VERIFY', 'true').lower()
+BENTRA_TLS_VERIFY = _tls_verify_raw not in ('false', '0', 'no')
 EXECUTION_TIMEOUT = int(os.environ.get('EXECUTION_TIMEOUT', 1800))  # 30 minutes
 STEP_TIMEOUT = int(os.environ.get('STEP_TIMEOUT', 300))  # 5 minutes
 
@@ -68,6 +71,37 @@ def _report_health(status: str, mode: str = "continuous", job_id: str | None = N
         )
     except Exception:
         pass
+
+
+class ActiveHeartbeat:
+    """Renews the runner's active lease every 45s while a job is executing.
+
+    Sends PUT /api/v1/runner/heartbeat/ so Bento knows the runner is still alive
+    even during long-running jobs where the poll loop is paused.
+    """
+
+    INTERVAL = 45
+
+    def __init__(self, session: requests.Session, api_url: str, instance_id: str, version: str, job_id: str):
+        self._session = session
+        self._url = f"{api_url}/api/v1/runner/heartbeat/"
+        self._payload = {"instance_id": instance_id, "version": version, "job_id": job_id}
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="heartbeat")
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.INTERVAL):
+            try:
+                self._session.put(self._url, json=self._payload, timeout=5)
+            except Exception:
+                pass
 
 
 class StructuredLogger:
@@ -827,9 +861,12 @@ class WorkflowRunner:
         # Track job outcome for ephemeral mode
         self.last_job_success = None
 
-        # Setup HTTP session with bearer token auth
+        # Setup HTTP session with bearer token auth and identity headers
         self._session = requests.Session()
+        self._session.verify = BENTRA_TLS_VERIFY
         self._session.headers["Authorization"] = f"Bearer {BENTRA_RUNNER_TOKEN}"
+        self._session.headers["X-Runner-Instance-Id"] = RUNNER_INSTANCE_ID
+        self._session.headers["X-Runner-Version"] = __version__
 
         self.vcs_credentials_client = VCSCredentialsClient(
             api_url=BENTRA_API_URL,
@@ -955,6 +992,9 @@ class WorkflowRunner:
         try:
             job_id = job["job_id"]
             logger.info(f"Processing job: {job_id}")
+
+            heartbeat = ActiveHeartbeat(self._session, BENTRA_API_URL, RUNNER_INSTANCE_ID, __version__, str(job_id))
+            heartbeat.start()
 
             # Create structured logger for this execution
             execution_logger = StructuredLogger(
@@ -1169,6 +1209,8 @@ class WorkflowRunner:
             result["completed_at"] = datetime.now().isoformat()
 
         finally:
+            heartbeat.stop()
+
             # Ensure completed_at is always set (early returns may skip it)
             if result.get("completed_at") is None:
                 result["completed_at"] = datetime.now().isoformat()
@@ -1204,7 +1246,6 @@ class WorkflowRunner:
     def start_consuming(self):
         """Start consuming jobs from Bentra API (continuous mode)"""
         logger.info(f"Starting continuous runner, polling {BENTRA_API_URL}...")
-        _report_health("idle", mode="continuous")
         try:
             while True:
                 try:
@@ -1213,8 +1254,7 @@ class WorkflowRunner:
                         timeout=35,
                     )
                     if resp.status_code == 204:
-                        _report_health("idle", mode="continuous")
-                        continue  # server already waited 30s; re-poll immediately
+                        continue  # poll renewed presence; re-poll immediately
                     if resp.ok:
                         try:
                             job = resp.json()
@@ -1222,9 +1262,7 @@ class WorkflowRunner:
                             logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
                             time.sleep(5)
                             continue
-                        _report_health("active", mode="continuous", job_id=job.get("deployment_id"))
                         self.process_job(job)
-                        _report_health("idle", mode="continuous")
                     else:
                         logger.error(f"Unexpected status {resp.status_code}, retrying in 5s")
                         time.sleep(5)
@@ -1335,6 +1373,46 @@ def parse_args():
     return parser.parse_args()
 
 
+def _print_banner(version: str, mode: str) -> None:
+    G = "\033[92m"   # bright green  — BENTRA letters
+    C = "\033[96m"   # bright cyan   — bento box border
+    Y = "\033[93m"   # bright yellow — dynamic values
+    R = "\033[0m"    # reset
+
+    print(
+        f"\n{G}"
+        "  ██████╗  ███████╗ ███╗   ██╗ ████████╗ ██████╗   █████╗ \n"
+        "  ██╔══██╗ ██╔════╝ ████╗  ██║ ╚══██╔══╝ ██╔══██╗ ██╔══██╗\n"
+        "  ██████╔╝ █████╗   ██╔██╗ ██║    ██║    ██████╔╝ ███████║\n"
+        "  ██╔══██╗ ██╔══╝   ██║╚██╗██║    ██║    ██╔══██╗ ██╔══██║\n"
+        "  ██████╔╝ ███████╗ ██║ ╚████║    ██║    ██║  ██║ ██║  ██║\n"
+        f"  ╚═════╝  ╚══════╝ ╚═╝  ╚═══╝    ╚═╝    ╚═╝  ╚═╝ ╚═╝  ╚═╝{R}\n"
+    )
+
+    host = (BENTRA_API_URL.replace("https://", "").replace("http://", "")
+            or "not configured")[:32]
+
+    lw, rw = 32, 14
+    l1 = "  workflow runner".ljust(lw)
+    l2 = "".ljust(lw)
+    l3 = f"  {host}".ljust(lw)
+    r1 = f"  v{version}".ljust(rw)
+    r2 = f"  {mode}".ljust(rw)
+    r3 = "  mode".ljust(rw)
+    h  = "═"
+
+    print(
+        f"{C}"
+        f"  ╔{h*lw}╦{h*rw}╗\n"
+        f"  ║{Y}{l1}{C}║{Y}{r1}{C}║\n"
+        f"  ║{l2}╠{h*rw}╣\n"
+        f"  ╠{h*lw}╣{Y}{r2}{C}║\n"
+        f"  ║{Y}{l3}{C}║{r3}║\n"
+        f"  ╚{h*lw}╩{h*rw}╝\n"
+        f"{R}"
+    )
+
+
 def main():
     """Main entry point"""
     import threading
@@ -1347,6 +1425,7 @@ def main():
         sys.exit(EXIT_INFRASTRUCTURE)
 
     args = parse_args()
+    _print_banner(__version__, "continuous" if args.continuous else "ephemeral")
 
     runner = WorkflowRunner()
 
