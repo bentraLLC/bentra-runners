@@ -15,7 +15,7 @@
 TOKEN="${BENTRA_RUNNER_TOKEN:?ERROR: BENTRA_RUNNER_TOKEN is not set. Export it first.}"
 KIND_CLUSTER="${KIND_CLUSTER:-desktop}"
 REPLICAS="${REPLICAS:-5}"
-CONTROL_PLANE="${CONTROL_PLANE:-http://host.docker.internal:8000}"
+CONTROL_PLANE="${CONTROL_PLANE:-http://100.110.197.30:8000}"
 IMAGE="bentra-runner:local"
 
 echo "==> Building Docker image ($IMAGE)..."
