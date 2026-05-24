@@ -1373,6 +1373,46 @@ def parse_args():
     return parser.parse_args()
 
 
+def _print_banner(version: str, mode: str) -> None:
+    G = "\033[92m"   # bright green  — BENTRA letters
+    C = "\033[96m"   # bright cyan   — bento box border
+    Y = "\033[93m"   # bright yellow — dynamic values
+    R = "\033[0m"    # reset
+
+    print(
+        f"\n{G}"
+        "  ██████╗  ███████╗ ███╗   ██╗ ████████╗ ██████╗   █████╗ \n"
+        "  ██╔══██╗ ██╔════╝ ████╗  ██║ ╚══██╔══╝ ██╔══██╗ ██╔══██╗\n"
+        "  ██████╔╝ █████╗   ██╔██╗ ██║    ██║    ██████╔╝ ███████║\n"
+        "  ██╔══██╗ ██╔══╝   ██║╚██╗██║    ██║    ██╔══██╗ ██╔══██║\n"
+        "  ██████╔╝ ███████╗ ██║ ╚████║    ██║    ██║  ██║ ██║  ██║\n"
+        f"  ╚═════╝  ╚══════╝ ╚═╝  ╚═══╝    ╚═╝    ╚═╝  ╚═╝ ╚═╝  ╚═╝{R}\n"
+    )
+
+    host = (BENTRA_API_URL.replace("https://", "").replace("http://", "")
+            or "not configured")[:32]
+
+    lw, rw = 32, 14
+    l1 = "  workflow runner".ljust(lw)
+    l2 = "".ljust(lw)
+    l3 = f"  {host}".ljust(lw)
+    r1 = f"  v{version}".ljust(rw)
+    r2 = f"  {mode}".ljust(rw)
+    r3 = "  mode".ljust(rw)
+    h  = "═"
+
+    print(
+        f"{C}"
+        f"  ╔{h*lw}╦{h*rw}╗\n"
+        f"  ║{Y}{l1}{C}║{Y}{r1}{C}║\n"
+        f"  ║{l2}╠{h*rw}╣\n"
+        f"  ╠{h*lw}╣{Y}{r2}{C}║\n"
+        f"  ║{Y}{l3}{C}║{r3}║\n"
+        f"  ╚{h*lw}╩{h*rw}╝\n"
+        f"{R}"
+    )
+
+
 def main():
     """Main entry point"""
     import threading
@@ -1385,6 +1425,7 @@ def main():
         sys.exit(EXIT_INFRASTRUCTURE)
 
     args = parse_args()
+    _print_banner(__version__, "continuous" if args.continuous else "ephemeral")
 
     runner = WorkflowRunner()
 
