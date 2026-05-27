@@ -50,6 +50,8 @@ LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() 
 __version__ = os.getenv("RUNNER_VERSION", "dev")
 
 RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
+RUNNER_NAME: str = os.environ.get("BENTRA_RUNNER_NAME", "") or RUNNER_INSTANCE_ID
+RUNNER_LABELS: str = os.environ.get("BENTRA_RUNNER_LABELS", "")
 
 
 def _report_health(status: str, mode: str = "continuous", job_id: str | None = None) -> None:
@@ -61,6 +63,8 @@ def _report_health(status: str, mode: str = "continuous", job_id: str | None = N
             f"{BENTRA_API_URL}/api/v1/runner/health/",
             json={
                 "instance_id": RUNNER_INSTANCE_ID,
+                "runner_name": RUNNER_NAME,
+                "runner_labels": RUNNER_LABELS,
                 "version": __version__,
                 "mode": mode,
                 "status": status,
@@ -85,7 +89,7 @@ class ActiveHeartbeat:
     def __init__(self, session: requests.Session, api_url: str, instance_id: str, version: str, job_id: str):
         self._session = session
         self._url = f"{api_url}/api/v1/runner/heartbeat/"
-        self._payload = {"instance_id": instance_id, "version": version, "job_id": job_id}
+        self._payload = {"instance_id": instance_id, "runner_name": RUNNER_NAME, "version": version, "job_id": job_id}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True, name="heartbeat")
 
@@ -866,6 +870,7 @@ class WorkflowRunner:
         self._session.verify = BENTRA_TLS_VERIFY
         self._session.headers["Authorization"] = f"Bearer {BENTRA_RUNNER_TOKEN}"
         self._session.headers["X-Runner-Instance-Id"] = RUNNER_INSTANCE_ID
+        self._session.headers["X-Runner-Name"] = RUNNER_NAME
         self._session.headers["X-Runner-Version"] = __version__
 
         self.vcs_credentials_client = VCSCredentialsClient(
@@ -1417,6 +1422,30 @@ def main():
     """Main entry point"""
     import threading
 
+    # Orchestrator fast-path: skip polling, process pre-claimed job directly.
+    # Set by the Docker orchestrator when it has already claimed a job from the API.
+    _prefetched_raw = os.environ.get("BENTRA_PREFETCHED_JOB", "")
+    if _prefetched_raw:
+        if not BENTRA_API_URL:
+            logger.error("BENTRA_API_URL is not configured")
+            sys.exit(EXIT_INFRASTRUCTURE)
+        if not BENTRA_RUNNER_TOKEN:
+            logger.error("BENTRA_RUNNER_TOKEN is not configured")
+            sys.exit(EXIT_INFRASTRUCTURE)
+        try:
+            _job = json.loads(_prefetched_raw)
+        except json.JSONDecodeError as e:
+            logger.error(f"BENTRA_PREFETCHED_JOB is not valid JSON: {e}")
+            sys.exit(EXIT_INFRASTRUCTURE)
+        _print_banner(__version__, "prefetched")
+        logger.info(f"Processing prefetched job: {_job.get('job_id', 'unknown')}")
+        _report_health("active", mode="prefetched", job_id=_job.get("deployment_id"))
+        runner = WorkflowRunner()
+        runner.process_job(_job)
+        _exit = EXIT_SUCCESS if runner.last_job_success else EXIT_JOB_FAILURE
+        logger.info(f"Exiting with code: {_exit}")
+        sys.exit(_exit)
+
     if not BENTRA_API_URL:
         logger.error("BENTRA_API_URL is not configured")
         sys.exit(EXIT_INFRASTRUCTURE)
@@ -1436,6 +1465,9 @@ def main():
         # Start health check server in background thread
         health_thread = threading.Thread(target=start_health_server, daemon=True)
         health_thread.start()
+
+        # Register with control plane immediately so runner appears in UI on startup
+        _report_health("idle", mode="continuous")
 
         # Start workflow runner (main thread) - consumes continuously
         runner.start_consuming()

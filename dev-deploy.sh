@@ -10,12 +10,14 @@
 #   KIND_CLUSTER   Kind cluster name (default: desktop)
 #   REPLICAS       Number of runner pods (default: 1)
 #   CONTROL_PLANE  Bento URL reachable from the pod (default: http://host.docker.internal:8000)
+#                  Same machine:      http://host.docker.internal:8000  (Docker → your Mac)
+#                  Remote mac server: http://100.110.197.30:8000        (Docker → server over Tailscale)
 # set -euo pipefail
 
 TOKEN="${BENTRA_RUNNER_TOKEN:?ERROR: BENTRA_RUNNER_TOKEN is not set. Export it first.}"
 KIND_CLUSTER="${KIND_CLUSTER:-desktop}"
 REPLICAS="${REPLICAS:-5}"
-CONTROL_PLANE="${CONTROL_PLANE:-http://100.110.197.30:8000}"
+CONTROL_PLANE="${CONTROL_PLANE:-http://host.docker.internal:8000}"
 IMAGE="bentra-runner:local"
 
 echo "==> Building Docker image ($IMAGE)..."
