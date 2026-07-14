@@ -1,0 +1,40 @@
+# docker-compose.yml
+# Local development: runs the Bentra orchestrator connected to the Docker socket.
+# The orchestrator spawns ephemeral bentra-runner worker containers on the
+# bentra-runners network for each job it claims.
+#
+# Usage:
+#   export BENTRA_RUNNER_TOKEN=rnr_...
+#   docker compose up --build
+#
+# Or use dev-docker.sh which handles building both images first:
+#   ./dev-docker.sh
+
+services:
+  orchestrator:
+    build:
+      context: runners
+      dockerfile: Dockerfile.orchestrator
+    environment:
+      - BENTRA_API_URL=${BENTRA_API_URL:-http://host.docker.internal:8000}
+      - BENTRA_RUNNER_TOKEN=${BENTRA_RUNNER_TOKEN}
+      - BENTRA_RUNNER_NAME=${BENTRA_RUNNER_NAME:-docker-local}
+      - BENTRA_RUNNER_LABELS=${BENTRA_RUNNER_LABELS:-}
+      - BENTRA_MAX_REPLICAS=${BENTRA_MAX_REPLICAS:-5}
+      - BENTRA_RUNNER_IMAGE=${BENTRA_RUNNER_IMAGE:-bentra-runner:latest}
+      - BENTRA_TLS_VERIFY=${BENTRA_TLS_VERIFY:-false}
+      - DOCKER_NETWORK=bentra-runners
+      - POLL_INTERVAL=${POLL_INTERVAL:-5}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    volumes:
+      # Docker socket mount — allows orchestrator to spawn sibling worker containers
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - bentra-runners
+    restart: unless-stopped
+
+networks:
+  bentra-runners:
+    driver: bridge
+    # Explicit name so spawned worker containers can join by this exact name
+    name: bentra-runners

@@ -23,13 +23,16 @@ jobs:
   # vX.Y.Z tag → X.Y.Z + X.Y + X + stable + sha-* tags
   build-push:
     name: Build & push image
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, kubernetes, kind]
     needs: [ci]
     outputs:
       version: ${{ steps.meta.outputs.version }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -75,7 +78,7 @@ jobs:
   # Runs only on version tag pushes (vX.Y.Z).
   chart:
     name: Publish Helm chart
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, kubernetes, kind]
     needs: [build-push]
     if: startsWith(github.ref, 'refs/tags/v')
 
@@ -104,7 +107,7 @@ jobs:
   # Runs only on version tag pushes (vX.Y.Z), after chart is published.
   release:
     name: Create GitHub Release
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, kubernetes, kind]
     needs: [chart]
     if: startsWith(github.ref, 'refs/tags/v')
 

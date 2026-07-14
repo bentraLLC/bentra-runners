@@ -58,7 +58,7 @@ spec:
     - type: postgresql
       metadata:
         # Count QUEUED deployments to determine how many runner pods to spawn
-        query: "SELECT COUNT(*) FROM deployments_deployment WHERE status = 'queued'"
+        query: "SELECT (SELECT COUNT(*) FROM deployments_deployment WHERE status = 'queued') + (SELECT COUNT(*) FROM processes_processrun WHERE status = 'queued')"
         targetQueryValue: "1"
         activationQueryValue: "1"
         dbName: postgres

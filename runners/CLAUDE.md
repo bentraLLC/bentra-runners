@@ -4,70 +4,75 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Bento Kubernetes Deployments - Kubernetes infrastructure for the Bento platform. Contains workflow runner workers, RabbitMQ/PostgreSQL deployments, and OpenBao secret management configuration. All resources deploy to the `bento-dev` namespace.
+Bentra workflow runner infrastructure. Contains the worker runner, a Docker orchestrator for local development, Kubernetes manifests, and Helm chart. Workers clone GitHub repos, parse `.bento/WORKFLOW/workflow.yml`, and execute steps as bash subprocesses.
 
 ## Architecture
 
+**Docker (local dev):**
 ```
-Django App (separate repo) → RabbitMQ ('bento-main' queue) → K8s ScaledJob Workers → RabbitMQ ('bento-results' queue) → Django Consumer
+Bentra API → orchestrator.py (Docker) → ephemeral worker containers (one per job)
 ```
 
-The workflow runner (`runners/worker.py`) is the core component. It operates as a KEDA ScaledJob (ephemeral by default): each Kubernetes Job processes exactly one RabbitMQ message then exits. Workers clone a GitHub repo, parse a `.bento/WORKFLOW/workflow.yml` YAML file, and execute each step as a bash subprocess. Form data from Django is converted to uppercase environment variables for steps.
+**Kubernetes (production):**
+```
+Bentra API → KEDA ScaledJob → ephemeral worker pods (one per job)
+```
 
-RabbitMQ queues (all quorum type): `bento-main` (work), `bento-retry` (delayed retry with TTL), `bento-dlq` (permanent failures), `bento-results` (back to Django).
+The worker polls `GET /api/v1/runner/jobs/next/` — returns HTTP 200 (job payload) or 204 (no job). Jobs are claimed server-side on first return.
 
 ## Key Components
 
-- **`runners/worker.py`** - Main worker: `WorkflowRunner` (RabbitMQ consumer, repo cloning, message routing), `WorkflowExecutor` (step execution, tool version management), `RetryPolicy` (configurable retry with exponential backoff)
-- **`runners/metrics.py`** - Prometheus metrics with Pushgateway support for ephemeral jobs
-- **`runners/openbao_auth.py`** - OpenBao/Vault authentication via Kubernetes ServiceAccount JWT exchange. Sets `OPENBAO_TOKEN`/`BAO_TOKEN`/`VAULT_TOKEN` in env before workflow steps run
-- **`runners/deploy.sh`** - Build, optionally push to registry, and deploy to Kubernetes. Supports `--kind NAME` for local Kind clusters
-- **`runners/test/send_test_payload.py`** - Sends test workflow payloads to RabbitMQ
-- **`openbao/`** - OpenBao secret engine setup scripts (Python, uses `hvac` client)
+- **`runners/worker.py`** - Main runner: `WorkflowRunner` (API polling, repo cloning, job dispatch), `WorkflowExecutor` (step execution, tool version management), `ActiveHeartbeat` (keep-alive during long jobs), `LogPublisher` (real-time log streaming)
+- **`runners/orchestrator.py`** - Docker orchestrator: polls API, spawns sibling worker containers via Docker SDK, maintains job queue and replica cap
+- **`runners/Dockerfile`** - Worker image: Python 3.11-slim + kubectl + tfenv + tofuenv. Pre-installs Terraform 1.5.5, OpenTofu 1.6.0/1.7.0/latest. Runs as non-root (uid 1000)
+- **`runners/Dockerfile.orchestrator`** - Orchestrator image: python:3.11-slim + requests + docker SDK only (~150MB)
+- **`runners/openbao_auth.py`** - OpenBao/Vault JWT authentication. Sets `OPENBAO_TOKEN`/`BAO_TOKEN`/`VAULT_TOKEN` in env before workflow steps run
+- **`runners/vcs_credentials_client.py`** - Fetches VCS clone tokens from Bentra API
+- **`runners/deploy.sh`** - Build and deploy to Kubernetes. Supports `--kind NAME` for local Kind clusters
+- **`runners/install.sh`** - Install runner as systemd service on a Linux VM
 
 ## Common Commands
 
-### Build and Deploy Runners
+### Docker — Local Dev
 ```bash
-# Build Docker image and load into Kind cluster
+# Build images
+docker build -t bentra-runner:latest runners/
+docker build -t bentra-orchestrator:latest -f runners/Dockerfile.orchestrator runners/
+
+# Create network (once)
+docker network create bentra-runners
+
+# Run orchestrator
+docker run -d \
+  --name bentra-orchestrator \
+  --network bentra-runners \
+  --restart unless-stopped \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -e BENTRA_API_URL=http://host.docker.internal:8000 \
+  -e BENTRA_RUNNER_TOKEN=rnr_... \
+  -e BENTRA_MAX_REPLICAS=5 \
+  -e BENTRA_RUNNER_IMAGE=bentra-runner:latest \
+  -e DOCKER_NETWORK=bentra-runners \
+  bentra-orchestrator:latest
+
+# Watch workers
+docker ps --filter label=bentra.managed=orchestrator
+docker logs -f bentra-orchestrator
+```
+
+### Kubernetes — Kind cluster
+```bash
 cd runners
-./deploy.sh --kind desktop
-
-# Build only (no deploy)
-./deploy.sh --skip-deploy
-
-# Deploy only (no build)
-./deploy.sh --skip-build
+./deploy.sh --kind desktop   # build and load into Kind
+./deploy.sh --skip-deploy    # build only
+./deploy.sh --skip-build     # deploy only
 ```
 
-### Local Development
+### Kubernetes — Operations
 ```bash
-# Start port forwards for all services (PostgreSQL, RabbitMQ)
-./start-port-forwards.sh
-
-# Run worker locally (ephemeral mode - default)
-cd runners && python worker.py
-
-# Run worker in continuous mode (long-running)
-cd runners && python worker.py --continuous
-
-# Send test payload to RabbitMQ
-cd runners && python test/send_test_payload.py
-
-# Stop port forwards
-./stop-port-forwards.sh
-```
-
-### Kubernetes Operations
-```bash
-# Apply individual manifests
 kubectl apply -f runners/kubernetes_deployment/configmap.yaml
 kubectl apply -f runners/kubernetes_deployment/scaledjob.yaml
-
-# Check runner pods/jobs
 kubectl get pods,jobs -n bento-dev -l app=workflow-runner
-
-# View worker logs
 kubectl logs -f job/<job-name> -n bento-dev
 ```
 
@@ -81,16 +86,22 @@ pip install -r requirements.txt
 
 ## Worker Modes
 
-The worker entrypoint (`worker.py`) has two modes:
-- **Ephemeral (default)**: `python worker.py` - processes one message via `basic_get`, exits with code 0 (success), 1 (job failure), 2 (infrastructure error), or 3 (no message). Used by KEDA ScaledJob.
-- **Continuous**: `python worker.py --continuous` - long-running consumer with health server (`:8080/health`, `:8080/ready`) and Prometheus metrics server (`:9090`).
+- **Ephemeral (default)**: `python worker.py` — polls once, processes one job, exits with code 0 (success), 1 (job failure), 2 (infrastructure error), 3 (no job). Used by KEDA ScaledJob.
+- **Continuous**: `python worker.py --continuous` — long-running poll loop with health server (`:8080/health`, `:8080/ready`).
+- **Prefetched**: Set `BENTRA_PREFETCHED_JOB='{...}'` — used by Docker orchestrator. Worker skips polling and processes the provided job JSON directly.
+
+## Orchestrator Design
+
+`orchestrator.py` manages a pool of up to `BENTRA_MAX_REPLICAS` (default 5, cap 10) worker containers:
+- Main thread: polls API every `POLL_INTERVAL` seconds (default 5s), spawns containers or queues jobs
+- Monitor thread (daemon): checks container status every 2s, prunes finished containers from tracking
+- Job queue: `queue.Queue(maxsize=MAX_REPLICAS)` — buffers jobs when at capacity
+- Poll throttle: skips polling when `active + queued >= MAX_REPLICAS` to avoid over-claiming jobs
+- Worker containers spawned with `remove=True` (Docker auto-removes on exit), labelled `bentra.managed=orchestrator`
+- Passes job to worker via `BENTRA_PREFETCHED_JOB` environment variable (full JSON)
 
 ## Configuration
 
-Worker configuration is via environment variables, defined in `runners/kubernetes_deployment/configmap.yaml`. Key settings: `RABBITMQ_HOST`, `RABBITMQ_VHOST` (bento-vhost), `RABBITMQ_WORKER_QUEUE` (bento-main), `EXECUTION_TIMEOUT` (1800s), `STEP_TIMEOUT` (300s), `OPENBAO_ADDR`, `OPENBAO_AUTH_METHOD`.
+Key worker env vars: `BENTRA_API_URL`, `BENTRA_RUNNER_TOKEN`, `BENTRA_RUNNER_NAME`, `BENTRA_RUNNER_LABELS`, `BENTRA_TLS_VERIFY`, `EXECUTION_TIMEOUT` (1800s), `STEP_TIMEOUT` (300s), `LOG_STREAMING_ENABLED`.
 
-Secrets go in `runners/kubernetes_deployment/secret.yaml` (gitignored, create from `secret.example.yaml`).
-
-## Docker Image
-
-Multi-stage build (`runners/Dockerfile`) based on Python 3.11-slim. Includes: kubectl, tfenv (Terraform version manager), tofuenv (OpenTofu version manager), git, jq. Pre-installs Terraform 1.5.5 and OpenTofu 1.6.0/1.7.0/latest. Runs as non-root user (uid 1000).
+Kubernetes config in `runners/kubernetes_deployment/configmap.yaml`. Secrets in `secret.yaml` (gitignored, create from `secret.example.yaml`).

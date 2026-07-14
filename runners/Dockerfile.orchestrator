@@ -1,0 +1,15 @@
+# syntax=docker/dockerfile:1
+# Lightweight orchestrator image.
+# Only needs Python, requests, and the Docker SDK to spawn sibling containers.
+# Does NOT include kubectl, Terraform, or OpenTofu (those live in the worker image).
+
+FROM python:3.11-slim
+
+RUN pip install --no-cache-dir \
+    requests==2.31.0 \
+    docker==7.1.0
+
+WORKDIR /app
+COPY orchestrator.py .
+
+ENTRYPOINT ["python3", "/app/orchestrator.py"]
