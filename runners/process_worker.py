@@ -164,11 +164,13 @@ def run_process_job(runner, job: dict) -> bool:
                     return False
 
             repo = job.get("repo") or {}
+            vcs_type = vcs_connector.get("vcs_type", "github") if vcs_connector else "github"
             if not runner.clone_repository(
                 repo.get("url", ""),
                 repo.get("branch") or "main",
                 clone_token,
                 workspace_dir,
+                vcs_type=vcs_type,
             ):
                 result["error"] = "Failed to clone repository after 3 attempts"
                 return False

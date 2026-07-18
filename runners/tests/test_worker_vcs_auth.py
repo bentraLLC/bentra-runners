@@ -12,11 +12,11 @@ from worker import WorkflowRunner
 
 
 class WorkerVCSAuthTests(unittest.TestCase):
-    def _build_job(self, auth_type, vcs_connector_override=...):
+    def _build_job(self, auth_type, vcs_connector_override=..., vcs_type="github", repo_url=None):
         vcs_connector = (
             {
                 "id": "connector-1",
-                "vcs_type": "github",
+                "vcs_type": vcs_type,
                 "auth_type": auth_type,
                 "owner": "example-org",
                 "client_id": None,
@@ -35,7 +35,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
             "runner_pool_id": None,
             "queued_at": "2026-01-01T00:00:00Z",
             "repo": {
-                "url": "https://github.com/example/repo.git",
+                "url": repo_url or "https://github.com/example/repo.git",
                 "branch": "main",
                 "working_directory": "",
             },
@@ -94,6 +94,39 @@ class WorkerVCSAuthTests(unittest.TestCase):
     def test_process_job_github_app_clones_with_fetched_token(self):
         self._run_process_job_for_auth_type("github_app")
 
+    def test_process_job_threads_vcs_type_from_connector(self):
+        runner = WorkflowRunner()
+        runner.post_completion = MagicMock()
+        runner.vcs_credentials_client.fetch_token = MagicMock(return_value="token-123")
+        runner.clone_repository = MagicMock(return_value=True)
+        runner.load_workflow = MagicMock(
+            return_value={"steps": [{"name": "Init", "run": "echo hello"}]}
+        )
+
+        fake_step_result = {
+            "name": "Init",
+            "status": "success",
+            "started_at": "2026-01-01T00:00:00",
+            "completed_at": "2026-01-01T00:00:01",
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "tool_versions": {},
+        }
+
+        job = self._build_job("pat", vcs_type="gitlab", repo_url="https://gitlab.com/example/repo.git")
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor") as mock_executor_class,
+            patch("worker.ensure_openbao_token_in_env", return_value=None),
+        ):
+            mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
+            runner.process_job(job)
+
+        runner.clone_repository.assert_called_once()
+        clone_call = runner.clone_repository.call_args
+        self.assertEqual(clone_call.kwargs.get("vcs_type"), "gitlab")
+
     def test_vcs_credentials_fetch_failure_captured_in_result(self):
         runner = WorkflowRunner()
         runner.post_completion = MagicMock()
@@ -110,6 +143,56 @@ class WorkerVCSAuthTests(unittest.TestCase):
         posted_result = runner.post_completion.call_args.args[1]
         self.assertIn("Failed to fetch VCS credentials", posted_result["error"])
         self.assertIn("connector-1", posted_result["error"])
+
+    @patch("worker.Repo.clone_from")
+    def test_clone_injects_github_credentials_by_default(self, mock_clone_from):
+        token = "ghp-secret-token"
+        runner = WorkflowRunner()
+        with tempfile.TemporaryDirectory(prefix="runner-test-") as target_dir:
+            success = runner.clone_repository(
+                repo_url="https://github.com/example/repo.git",
+                branch="main",
+                token=token,
+                target_dir=target_dir,
+            )
+
+        self.assertTrue(success)
+        cloned_url = mock_clone_from.call_args.args[0]
+        self.assertEqual(cloned_url, f"https://x-access-token:{token}@github.com/example/repo.git")
+
+    @patch("worker.Repo.clone_from")
+    def test_clone_injects_gitlab_oauth2_credentials(self, mock_clone_from):
+        token = "glpat-secret-token"
+        runner = WorkflowRunner()
+        with tempfile.TemporaryDirectory(prefix="runner-test-") as target_dir:
+            success = runner.clone_repository(
+                repo_url="https://gitlab.com/example/repo.git",
+                branch="main",
+                token=token,
+                target_dir=target_dir,
+                vcs_type="gitlab",
+            )
+
+        self.assertTrue(success)
+        cloned_url = mock_clone_from.call_args.args[0]
+        self.assertEqual(cloned_url, f"https://oauth2:{token}@gitlab.com/example/repo.git")
+
+    @patch("worker.Repo.clone_from")
+    def test_clone_skips_injection_for_unregistered_vcs_type(self, mock_clone_from):
+        token = "some-token"
+        runner = WorkflowRunner()
+        with tempfile.TemporaryDirectory(prefix="runner-test-") as target_dir:
+            success = runner.clone_repository(
+                repo_url="https://bitbucket.org/example/repo.git",
+                branch="main",
+                token=token,
+                target_dir=target_dir,
+                vcs_type="bitbucket",
+            )
+
+        self.assertTrue(success)
+        cloned_url = mock_clone_from.call_args.args[0]
+        self.assertEqual(cloned_url, "https://bitbucket.org/example/repo.git")
 
     @patch("worker.Repo.clone_from")
     def test_clone_failure_audit_redacts_token(self, mock_clone_from):
@@ -245,6 +328,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         runner.clone_repository.assert_called_once()
         clone_call = runner.clone_repository.call_args
         self.assertIsNone(clone_call.args[2])
+        self.assertEqual(clone_call.kwargs.get("vcs_type"), "github")
 
     def test_post_completion_includes_required_fields(self):
         runner = WorkflowRunner()
