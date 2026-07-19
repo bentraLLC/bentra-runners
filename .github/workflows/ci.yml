@@ -21,7 +21,7 @@ jobs:
         run: helm lint charts/bentra-runner/ --set runner.token=rnr_placeholder
 
       - name: Dockerfile lint (hadolint)
-        run: docker run --rm -i hadolint/hadolint:2.14.0 --failure-threshold error < runners/Dockerfile
+        run: docker run --rm -i hadolint/hadolint:v2.14.0 --failure-threshold error < runners/Dockerfile
 
   test:
     name: Test
