@@ -1,0 +1,82 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+`bentra-runners` builds and ships the Bentra workflow runner: a worker that clones a GitHub repo, parses `.bento/WORKFLOW/workflow.yml`, and executes its steps as bash subprocesses, reporting status/logs back to the Bentra control plane. The runner is distributed as a Docker image plus a Helm chart, and can be deployed either as ephemeral Kubernetes pods (KEDA `ScaledJob`, production) or as Docker containers spawned by a local orchestrator (dev).
+
+All runner/orchestrator source lives under `runners/`, which has its own more detailed `runners/CLAUDE.md` — read that before touching `worker.py`, `orchestrator.py`, or the Kubernetes manifests. This file covers the repo as a whole: layout, release flow, and top-level dev commands.
+
+## Repository Layout
+
+```
+bentra-runners/
+├── runners/                    # Worker + orchestrator source (see runners/CLAUDE.md)
+│   ├── worker.py                 Main runner: polls jobs, clones repo, executes workflow steps
+│   ├── orchestrator.py           Docker orchestrator: spawns ephemeral worker containers
+│   ├── Dockerfile                Worker image (Python 3.11-slim + kubectl + tfenv/tofuenv)
+│   ├── Dockerfile.orchestrator   Orchestrator image (lightweight, no IaC tooling)
+│   ├── kubernetes_deployment/    Raw K8s manifests (ConfigMap, Secret, ScaledJob, RBAC)
+│   ├── deploy.sh                 Build + deploy to a Kind cluster
+│   ├── install.sh                Install runner as a systemd service on a VM
+│   └── tests/                    pytest suite
+├── charts/bentra-runner/       # Helm chart (production deploy path, published as OCI to GHCR)
+├── docker-compose.yml          # Local orchestrator + Docker socket wiring
+├── dev-deploy.sh                Build → kind load → helm upgrade, for testing worker changes on Kind
+├── dev-docker.sh                Build both images → docker compose up, for local Docker orchestrator dev
+├── VERSION                     # Single source of truth for the released version
+└── CHANGELOG.md                # Keep a Changelog format; release notes are extracted from here
+```
+
+## Common Commands
+
+### Local dev — Kubernetes (Kind)
+```bash
+export BENTRA_RUNNER_TOKEN=rnr_...
+./dev-deploy.sh                 # build image, kind load, helm upgrade --install
+# env overrides: KIND_CLUSTER, REPLICAS, CONTROL_PLANE
+```
+See the `local-k8s-setup` skill for how this repo's Kind deployment relates to the `desktop` cluster and other Bentra repos.
+
+### Local dev — Docker orchestrator
+```bash
+export BENTRA_RUNNER_TOKEN=rnr_...
+./dev-docker.sh                 # builds both images, then `docker compose up`
+# SKIP_BUILD=1 to skip rebuilding images
+```
+
+### Tests
+```bash
+cd runners
+python3 -m venv .venv && source .venv/bin/activate
+pip install pytest -r requirements.txt -r tests/requirements.txt
+python -m pytest tests/ -v
+```
+Run a single test: `python -m pytest tests/test_worker_vcs_auth.py -v` or `-k <name>`.
+
+### Lint (mirrors CI)
+```bash
+helm lint charts/bentra-runner/ --set runner.token=rnr_placeholder
+hadolint runners/Dockerfile
+```
+
+## CI/CD (`.github/workflows/`)
+
+- **`ci.yml`** — runs on every PR and push to `main`/tags: Helm lint + hadolint, pytest (`runners/tests/`), and a build-validate step (builds the worker image, no push). Runs on self-hosted `[kubernetes, kind]` runners — i.e. this repo's own runner infrastructure builds and tests itself.
+- **`publish.yml`** — runs on push to `main` and `vX.Y.Z` tags, gated on `ci.yml` passing first:
+  - `main` push → builds/pushes the worker image tagged `edge` + `sha-<short>` to `ghcr.io/bentrallc/runner`.
+  - `vX.Y.Z` tag push → additionally tags `X.Y.Z`/`X.Y`/`X`/`stable`, packages and pushes the Helm chart as an OCI artifact (`ghcr.io/bentrallc/charts/bentra-runner`) with its version stamped from the tag, and cuts a GitHub Release with notes extracted from the matching `## [X.Y.Z]` section of `CHANGELOG.md`.
+
+To cut a release: bump `VERSION`, add a dated section to `CHANGELOG.md` under `## [X.Y.Z]`, then push a `vX.Y.Z` tag.
+
+## Architecture Notes
+
+Two deployment topologies produce the same worker container, wired differently:
+
+```
+Docker (local dev):   Bentra API → orchestrator.py (Docker)      → ephemeral worker containers (one per job)
+Kubernetes (prod):    Bentra API → KEDA ScaledJob                → ephemeral worker pods (one per job)
+```
+
+The worker polls `GET /api/v1/runner/jobs/next/` (200 = job claimed, 204 = none); jobs are claimed server-side on first return, so the orchestrator's poll throttle (skip polling once `active + queued >= MAX_REPLICAS`) exists to avoid over-claiming work it can't run yet. See `runners/CLAUDE.md` for the full breakdown of worker modes (ephemeral/continuous/prefetched), orchestrator internals, and configuration env vars.
