@@ -15,25 +15,22 @@ jobs:
     name: Lint
     runs-on: [self-hosted, kubernetes, kind]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Helm lint
         run: helm lint charts/bentra-runner/ --set runner.token=rnr_placeholder
 
       - name: Dockerfile lint (hadolint)
-        uses: hadolint/hadolint-action@v3.1.0
-        with:
-          dockerfile: runners/Dockerfile
-          failure-threshold: error
+        run: docker run --rm -i hadolint/hadolint:v2.14.0 hadolint --failure-threshold error - < runners/Dockerfile
 
   test:
     name: Test
     runs-on: [self-hosted, kubernetes, kind]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -51,13 +48,13 @@ jobs:
     name: Build validate
     runs-on: [self-hosted, kubernetes, kind]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: runners/
           platforms: linux/amd64
