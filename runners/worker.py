@@ -13,6 +13,7 @@ import uuid
 import argparse
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 from git import Repo
 import yaml
 
@@ -858,6 +859,36 @@ class WorkflowExecutor:
         return results
 
 
+# Maps VCS connector type -> function building the HTTPS "userinfo" (user:pass)
+# portion of a clone URL for that provider. New connector types register here.
+_CLONE_USERINFO_BUILDERS = {
+    "github": lambda token: f"x-access-token:{token}",
+    "gitlab": lambda token: f"oauth2:{token}",
+}
+
+
+def _inject_clone_credentials(repo_url: str, token: str | None, vcs_type: str) -> str:
+    """Return repo_url with HTTP Basic auth credentials injected for the given
+    connector type. Unregistered vcs_types are left unmodified (unauthenticated
+    clone) rather than guessing an auth scheme."""
+    if not token:
+        return repo_url
+
+    builder = _CLONE_USERINFO_BUILDERS.get(vcs_type)
+    if builder is None:
+        return repo_url
+
+    parts = urlsplit(repo_url)
+    if not parts.scheme.startswith("http"):
+        return repo_url
+
+    netloc = f"{builder(token)}@{parts.hostname}"
+    if parts.port:
+        netloc = f"{netloc}:{parts.port}"
+
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 class WorkflowRunner:
     """Main workflow runner that processes jobs from Bentra API"""
 
@@ -884,14 +915,12 @@ class WorkflowRunner:
             return value
         return str(value).replace(secret, "***")
 
-    def clone_repository(self, repo_url, branch, token, target_dir, execution_logger=None):
-        """Clone GitHub repository with retry logic"""
+    def clone_repository(self, repo_url, branch, token, target_dir, vcs_type="github", execution_logger=None):
+        """Clone a repository with retry logic, authenticating per the connector's vcs_type."""
         max_retries = 3
         retry_delay = 2
 
-        # Add token to URL for authentication (works for PAT and GitHub App installation tokens)
-        if token and 'github.com' in repo_url:
-            repo_url = repo_url.replace('https://github.com/', f'https://x-access-token:{token}@github.com/')
+        repo_url = _inject_clone_credentials(repo_url, token, vcs_type)
 
         clone_start_time = time.time()
 
@@ -1060,16 +1089,18 @@ class WorkflowRunner:
                     return
 
             # Clone repository
+            vcs_type = vcs_connector.get("vcs_type", "github") if vcs_connector else "github"
             clone_success = self.clone_repository(
                 job["repo"]["url"],
                 job["repo"]["branch"],
                 clone_token,
                 workspace_dir,
+                vcs_type=vcs_type,
                 execution_logger=execution_logger
             )
 
             if not clone_success:
-                result["error"] = "Failed to clone GitHub repository after 3 attempts"
+                result["error"] = "Failed to clone repository after 3 attempts"
                 result["status"] = "failed"
                 return
 
