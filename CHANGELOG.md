@@ -5,9 +5,11 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-07-19
 
 ### Added
+- Lease-based runner health via Redis TTLs — presence heartbeat replaces the old
+  polling-only health reporting so runners register and stay visible in the Bentra UI
 - Docker orchestrator (`orchestrator.py`, `Dockerfile.orchestrator`) — lightweight container
   that polls the Bentra API and spawns a fresh ephemeral worker container per job
 - `BENTRA_PREFETCHED_JOB` env var support in `worker.py` — allows the orchestrator to pass
@@ -18,6 +20,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Worker containers automatically join a shared Docker network and are labelled
   `bentra.managed=orchestrator` for easy `docker ps` filtering
 - Worker containers are auto-removed by Docker on exit (`--rm`)
+- Generalized VCS clone-auth to support GitLab (and future connector types), not just GitHub
+- ANSI startup banner with BENTRA logo and bento box art
+- `dev-deploy.sh` local dev deploy script with configurable `CONTROL_PLANE` and TLS verify
+  override
+
+### Fixed
+- Corrected default `CONTROL_PLANE` for local dev (previously resolved to the wrong host
+  when the Kind cluster runs on a separate machine from the control plane)
+- CI/publish workflow hadolint invocation and image tag fixes
 
 ## [0.1.0] - TBD
 
