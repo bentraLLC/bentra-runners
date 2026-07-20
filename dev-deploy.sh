@@ -16,7 +16,7 @@
 
 TOKEN="${BENTRA_RUNNER_TOKEN:?ERROR: BENTRA_RUNNER_TOKEN is not set. Export it first.}"
 KIND_CLUSTER="${KIND_CLUSTER:-desktop}"
-REPLICAS="${REPLICAS:-5}"
+REPLICAS="${REPLICAS:-1}"
 CONTROL_PLANE="${CONTROL_PLANE:-http://host.docker.internal:8000}"
 IMAGE="bentra-runner:local"
 
