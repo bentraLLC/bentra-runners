@@ -5,6 +5,12 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-07-19
+
+Re-cut of 0.3.0 — the original v0.3.0 tag's CI runs got stuck queued behind a GitHub Actions
+self-hosted runner service disruption and were cancelled before ever building/publishing;
+no 0.3.0 artifacts were ever published. Same content, new tag.
+
 ## [0.3.0] - 2026-07-19
 
 ### Added
