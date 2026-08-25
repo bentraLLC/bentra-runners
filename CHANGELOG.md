@@ -5,6 +5,21 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Runner startup/health reliability: `worker.py` (continuous mode) and `orchestrator.py`
+  no longer retry control-plane poll failures forever with no terminal failure state. A
+  new `control_plane_health.ConnectivityTracker` classifies each failure as fatal
+  (4xx — a client/protocol error retrying won't fix, e.g. the `instance_id` validation
+  error behind the `Unexpected status 400` loop) or transient (network errors, 5xx). Before
+  the first successful poll, either kind exits non-zero after 3 attempts (~35s) — "fail on
+  start" instead of "start successfully and log forever." After a successful poll, fatal
+  failures still exit fast (3 consecutive) while transient failures get up to 30 minutes of
+  retries before giving up. Every non-2xx response now logs its response body, not just the
+  status code. The Helm chart's `/ready` probe (previously hardcoded to always report ready)
+  now reflects real connectivity state.
+
 ## [0.9.1] - 2026-10-11
 
 ### Fixed

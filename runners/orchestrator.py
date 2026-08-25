@@ -37,6 +37,12 @@ from typing import Optional
 import docker
 import requests
 
+from control_plane_health import ConnectivityTracker
+
+# Exit code for control-plane connectivity/protocol failures — matches
+# worker.py's EXIT_INFRASTRUCTURE convention.
+EXIT_INFRASTRUCTURE = 2
+
 # ── Configuration ─────────────────────────────────────────────────────────────
 
 BENTRA_API_URL: str = os.environ.get("BENTRA_API_URL", "").rstrip("/")
@@ -124,6 +130,7 @@ class Orchestrator:
         })
 
         self._docker = docker.from_env()
+        self._connectivity = ConnectivityTracker()
 
         # container_name → Container; mutated only under _lock
         self._active: dict[str, docker.models.containers.Container] = {}
@@ -164,6 +171,9 @@ class Orchestrator:
 
                 if total_committed < MAX_REPLICAS:
                     job = self._poll_once()
+                    if self._connectivity.should_exit():
+                        logger.error(f"FATAL: {self._connectivity.exit_reason()} — exiting")
+                        sys.exit(EXIT_INFRASTRUCTURE)
                     if job is not None:
                         self._enqueue_or_spawn(job)
                     else:
@@ -195,15 +205,19 @@ class Orchestrator:
                 timeout=35,
             )
         except requests.exceptions.RequestException as e:
+            self._connectivity.record_failure(exc=e)
             logger.warning(f"Poll request failed: {e}")
             return None
 
         if resp.status_code == 204:
+            self._connectivity.record_success()
             return None
         if not resp.ok:
-            logger.warning(f"Unexpected poll status {resp.status_code}")
+            self._connectivity.record_failure(resp=resp)
+            logger.warning(f"Unexpected poll status {resp.status_code}: {(resp.text or '')[:200]}")
             return None
 
+        self._connectivity.record_success()
         try:
             job = resp.json()
         except ValueError as e:

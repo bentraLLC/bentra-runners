@@ -24,6 +24,7 @@ from log_publisher import LogPublisher  # noqa: F401  (re-exported; tests patch 
 from secrets_client import SecretsClient
 import datasets as job_datasets
 from step_plan import KIND_DEPENDENCY, KIND_OUTPUTS, KIND_WORKFLOW, SETUP_STEP_NAME, build_step_plan, first_workflow_index
+from control_plane_health import ConnectivityTracker
 from vcs_credentials_client import VCSCredentialsClient
 
 # Exit codes for ephemeral mode
@@ -76,6 +77,10 @@ __version__ = os.getenv("RUNNER_VERSION", "dev")
 RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
 RUNNER_NAME: str = os.environ.get("BENTRA_RUNNER_NAME", "") or RUNNER_INSTANCE_ID
 RUNNER_LABELS: str = os.environ.get("BENTRA_RUNNER_LABELS", "")
+
+# Shared by the poll loop (records outcomes) and the health server's /ready
+# handler (reads live state) — see control_plane_health.py.
+_connectivity = ConnectivityTracker()
 
 
 def _report_health(status: str, mode: str = "continuous", job_id: str | None = None) -> None:
@@ -1437,8 +1442,10 @@ class WorkflowRunner:
                         timeout=35,
                     )
                     if resp.status_code == 204:
+                        _connectivity.record_success()
                         continue  # poll renewed presence; re-poll immediately
                     if resp.ok:
+                        _connectivity.record_success()
                         try:
                             job = resp.json()
                         except ValueError as e:
@@ -1447,10 +1454,21 @@ class WorkflowRunner:
                             continue
                         self.process_job(job)
                     else:
-                        logger.error(f"Unexpected status {resp.status_code}, retrying in 5s")
+                        _connectivity.record_failure(resp=resp)
+                        logger.error(
+                            f"Unexpected status {resp.status_code}, retrying in 5s: "
+                            f"{(resp.text or '')[:200]}"
+                        )
+                        if _connectivity.should_exit():
+                            logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
+                            sys.exit(EXIT_INFRASTRUCTURE)
                         time.sleep(5)
                 except requests.exceptions.RequestException as e:
+                    _connectivity.record_failure(exc=e)
                     logger.error(f"Poll request failed: {e}, retrying in 5s")
+                    if _connectivity.should_exit():
+                        logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
+                        sys.exit(EXIT_INFRASTRUCTURE)
                     time.sleep(5)
         except KeyboardInterrupt:
             logger.info("Shutting down gracefully...")
@@ -1481,7 +1499,7 @@ class WorkflowRunner:
             logger.info("No job available")
             return EXIT_NO_MESSAGE
         if not resp.ok:
-            logger.error(f"Job poll returned {resp.status_code}")
+            logger.error(f"Job poll returned {resp.status_code}: {(resp.text or '')[:200]}")
             return EXIT_INFRASTRUCTURE
 
         job = resp.json()
@@ -1514,13 +1532,15 @@ def start_health_server(port=8080):
                 self.wfile.write(json.dumps(health_status).encode())
 
             elif self.path == '/ready':
-                # Readiness probe - always ready if server is running
-                self.send_response(200)
+                # Readiness probe - reflects real control-plane connectivity
+                # state tracked by _connectivity, not just "server is running".
+                ready = _connectivity.is_ready()
+                self.send_response(200 if ready else 503)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
 
                 ready_status = {
-                    "status": "ready",
+                    "status": "ready" if ready else "not_ready",
                     "timestamp": datetime.now().isoformat()
                 }
 
