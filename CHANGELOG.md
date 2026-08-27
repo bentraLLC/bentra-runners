@@ -5,6 +5,15 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-08-24
+
+### Fixed
+- Chart's default `image.tag` was still pinned to `0.1.0`, which predates
+  the `/api/v1/runner/health/` endpoint fix (shipped in 0.2.0+). Any
+  install/upgrade that didn't explicitly override `image.tag` silently
+  pulled the broken pre-fix image and never reported healthy. Bumped the
+  default to `0.3.1`.
+
 ## [0.3.1] - 2026-07-19
 
 Re-cut of 0.3.0 — the original v0.3.0 tag's CI runs got stuck queued behind a GitHub Actions
