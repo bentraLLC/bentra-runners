@@ -1,0 +1,10 @@
+name: "GitHub API Smoke Test"
+description: "Round-trips the GitHub API (create repo, write a file, verify, delete) to prove this runner's GitHub connectivity end-to-end."
+version: "2.0"
+
+steps:
+  - name: "GitHub round-trip test"
+    run: |
+      #!/bin/bash
+      set -e
+      python3 scripts/github_roundtrip_test.py
