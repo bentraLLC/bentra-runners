@@ -5,9 +5,17 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.2] - 2026-08-24
+## [0.3.2] - 2026-09-16
 
 ### Fixed
+- Worker ignored `repo.workflow_file_path` from the Bento job payload and always
+  looked for `.bento/WORKFLOW/workflow.yml` (wrong case), so every VCS-backed run
+  failed with "Failed to load or parse workflow YAML file" on a case-sensitive
+  filesystem. Now reads the nested path, falls back to the legacy top-level key,
+  and defaults to the canonical `.bento/workflow/workflow.yml`.
+- Failures before the first step (credentials, clone, YAML load, tool setup) are
+  now published to the run log stream so the Bento UI no longer shows an empty
+  log for an instantly-failed run.
 - Chart's default `image.tag` was still pinned to `0.1.0`, which predates
   the `/api/v1/runner/health/` endpoint fix (shipped in 0.2.0+). Any
   install/upgrade that didn't explicitly override `image.tag` silently
