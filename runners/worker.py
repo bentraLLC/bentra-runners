@@ -48,6 +48,9 @@ LOG_BATCH_SIZE = int(os.environ.get('LOG_BATCH_SIZE', 10))
 LOG_BATCH_FLUSH_INTERVAL = float(os.environ.get('LOG_BATCH_FLUSH_INTERVAL', 0.2))
 LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() == 'true'
 
+# Canonical workflow definition path inside a cloned repo (must match the Bento control plane).
+DEFAULT_WORKFLOW_FILE_PATH = ".bento/workflow/workflow.yml"
+
 __version__ = os.getenv("RUNNER_VERSION", "dev")
 
 RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
@@ -1104,12 +1107,19 @@ class WorkflowRunner:
                 result["status"] = "failed"
                 return
 
-            # Load workflow YAML
-            workflow_file_path = job.get("workflow_file_path", ".bento/WORKFLOW/workflow.yml")
+            # Load workflow YAML. Bento sends the path under `repo`; older control
+            # planes sent it at the top level.
+            workflow_file_path = (
+                (job.get("repo") or {}).get("workflow_file_path")
+                or job.get("workflow_file_path")
+                or DEFAULT_WORKFLOW_FILE_PATH
+            )
             workflow = self.load_workflow(workspace_dir, workflow_file_path)
 
             if not workflow:
-                result["error"] = "Failed to load or parse workflow YAML file"
+                result["error"] = (
+                    f"Failed to load or parse workflow YAML file at '{workflow_file_path}'"
+                )
                 result["status"] = "failed"
                 return
             if not isinstance(workflow, dict):
@@ -1259,6 +1269,13 @@ class WorkflowRunner:
             if log_publisher is not None:
                 _valid_statuses = {"success", "failed", "timeout"}
                 _stream_status = result["status"] if result["status"] in _valid_statuses else "failed"
+                # Failures before any step ran (credentials, clone, YAML, tool setup)
+                # never produce step output — surface the error in the run log.
+                if _stream_status != "success" and result["error"] and not result["steps"]:
+                    try:
+                        log_publisher.publish_line("Runner setup", "stderr", result["error"])
+                    except Exception:
+                        pass
                 try:
                     log_publisher.close(status=_stream_status)
                 except Exception:

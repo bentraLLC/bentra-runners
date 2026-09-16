@@ -38,9 +38,9 @@ class WorkerVCSAuthTests(unittest.TestCase):
                 "url": repo_url or "https://github.com/example/repo.git",
                 "branch": "main",
                 "working_directory": "",
+                "workflow_file_path": ".bento/workflow/workflow.yml",
             },
             "vcs_connector": vcs_connector,
-            "workflow_file_path": ".bento/workflow/workflow.yml",
             "openbao": {"mount_point": "bento", "variable_collection_ids": [], "variables": []},
             "form_data": {},
         }
