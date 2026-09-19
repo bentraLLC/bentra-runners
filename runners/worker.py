@@ -11,7 +11,7 @@ import sys
 import threading
 import uuid
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from git import Repo
@@ -19,7 +19,10 @@ import yaml
 
 import requests
 
+from checks import parse_check_line
+from log_publisher import LogPublisher  # noqa: F401  (re-exported; tests patch worker.LogPublisher)
 from secrets_client import SecretsClient
+from step_plan import KIND_DEPENDENCY, KIND_WORKFLOW, SETUP_STEP_NAME, build_step_plan, first_workflow_index
 from vcs_credentials_client import VCSCredentialsClient
 
 # Exit codes for ephemeral mode
@@ -44,12 +47,14 @@ EXECUTION_TIMEOUT = int(os.environ.get('EXECUTION_TIMEOUT', 1800))  # 30 minutes
 STEP_TIMEOUT = int(os.environ.get('STEP_TIMEOUT', 300))  # 5 minutes
 
 # Log streaming configuration
-LOG_BATCH_SIZE = int(os.environ.get('LOG_BATCH_SIZE', 10))
-LOG_BATCH_FLUSH_INTERVAL = float(os.environ.get('LOG_BATCH_FLUSH_INTERVAL', 0.2))
 LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() == 'true'
 
 # Canonical workflow definition path inside a cloned repo (must match the Bento control plane).
 DEFAULT_WORKFLOW_FILE_PATH = ".bento/workflow/workflow.yml"
+
+# Every step runs under a strict shell: any failing command (including inside a
+# pipe) fails the step, so a workflow can't silently continue past an error.
+STEP_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
 
 # Runner credentials that must never be visible to user-authored steps.
 _STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN"}
@@ -139,7 +144,7 @@ class StructuredLogger:
     def _format_log(self, level, message, extra=None):
         """Format log as JSON structure"""
         log_entry = {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "level": level,
             "message": message,
             "logger": self.logger.name,
@@ -452,120 +457,6 @@ class RetryPolicy:
             return initial_delay
 
 
-class LogPublisher:
-    """Publishes real-time log lines to Bentra API for live streaming.
-
-    Uses a background thread to flush batched log lines via HTTP POST.
-    Best-effort: if the connection fails, all operations become no-ops and
-    workflow execution continues unaffected.
-    """
-
-    def __init__(self, api_url: str, job_id: str, headers: dict, attempt: int = 1):
-        import queue as queue_mod
-        import threading
-
-        self._api_url = api_url
-        self._job_id = job_id
-        self._headers = headers
-        self._attempt = attempt
-        self._failed = False
-        self._closed = False
-        self._seq = 0
-        self._total_lines = 0
-        self._queue = queue_mod.Queue()
-        self._lock = threading.Lock()
-
-        try:
-            resp = requests.post(
-                f"{self._api_url}/api/v1/runner/runs/{self._job_id}/logs/",
-                json={"type": "stream_start", "attempt": attempt},
-                headers=self._headers,
-                timeout=15,
-            )
-            resp.raise_for_status()
-        except Exception:
-            logger.warning("LogPublisher: failed to send stream_start — log streaming disabled")
-            self._failed = True
-            return
-
-        # Start background flush thread
-        self._stop_event = threading.Event()
-        self._flush_thread = threading.Thread(target=self._flush_loop, daemon=True)
-        self._flush_thread.start()
-
-    def publish_line(self, step_name: str, stream: str, content: str) -> None:
-        """Enqueue a log line for batched publishing. Thread-safe."""
-        if self._failed or self._closed:
-            return
-        with self._lock:
-            seq = self._seq
-            self._seq += 1
-        self._queue.put({
-            "seq": seq,
-            "step_name": step_name,
-            "stream": stream,
-            "content": content,
-            "timestamp": datetime.utcnow().isoformat() + "Z",
-        })
-
-    def _flush_loop(self) -> None:
-        """Background thread: drain queue and publish batches."""
-        while not self._stop_event.is_set():
-            self._stop_event.wait(timeout=LOG_BATCH_FLUSH_INTERVAL)
-            self._flush_batch()
-
-    def _flush_batch(self) -> None:
-        """Drain up to LOG_BATCH_SIZE lines and publish as one message."""
-        import queue as queue_mod
-
-        lines = []
-        try:
-            while len(lines) < LOG_BATCH_SIZE:
-                try:
-                    lines.append(self._queue.get_nowait())
-                except queue_mod.Empty:
-                    break
-
-            if not lines:
-                return
-
-            self._total_lines += len(lines)
-            resp = requests.post(
-                f"{self._api_url}/api/v1/runner/runs/{self._job_id}/logs/",
-                json={"type": "log_batch", "lines": lines},
-                headers=self._headers,
-                timeout=15,
-            )
-            resp.raise_for_status()
-        except Exception:
-            logger.debug("LogPublisher: failed to publish log batch")
-
-    def close(self, status: str = "success") -> None:
-        """Stop flush thread, drain remaining lines, publish stream_end."""
-        if self._failed or self._closed:
-            return
-        self._closed = True
-
-        # Stop the flush thread
-        self._stop_event.set()
-        self._flush_thread.join(timeout=5)
-
-        # Drain any remaining lines
-        try:
-            self._flush_batch()
-
-            # Publish stream_end sentinel
-            resp = requests.post(
-                f"{self._api_url}/api/v1/runner/runs/{self._job_id}/logs/",
-                json={"type": "stream_end", "status": status},
-                headers=self._headers,
-                timeout=15,
-            )
-            resp.raise_for_status()
-        except Exception:
-            logger.debug("LogPublisher: failed to publish stream_end")
-
-
 class WorkflowExecutor:
     """Handles execution of workflow steps"""
 
@@ -696,157 +587,201 @@ class WorkflowExecutor:
                     pass  # best-effort
         pipe.close()
 
-    def execute_step(self, step_name, step_command, step_config=None, step_timeout=STEP_TIMEOUT):
-        """Execute a single workflow step with optional per-step tool configuration"""
-        import hashlib
-        import threading
-
+    def execute_step(
+        self,
+        step_name,
+        step_command,
+        step_config=None,
+        step_timeout=STEP_TIMEOUT,
+        step_index=None,
+        step_kind=KIND_WORKFLOW,
+    ):
+        """Execute a single workflow step under a strict shell, publishing
+        step_start / step_check / step_end events around it."""
+        step_config = step_config or {}
         logger.info(f"Executing step: {step_name}")
-
-        # Handle per-step tool versions
-        if step_config and "tools" in step_config:
-            if "terraform_version" in step_config["tools"]:
-                self.tool_manager.set_terraform_version(step_config["tools"]["terraform_version"])
-                self.logger.audit("tool_version_set", tool="terraform", version=step_config["tools"]["terraform_version"], scope="step")
-            if "opentofu_version" in step_config["tools"]:
-                self.tool_manager.set_opentofu_version(step_config["tools"]["opentofu_version"])
-                self.logger.audit("tool_version_set", tool="opentofu", version=step_config["tools"]["opentofu_version"], scope="step")
+        self._apply_step_tool_versions(step_config)
 
         step_result = {
             "name": step_name,
+            "index": step_index,
             "status": "success",
             "started_at": datetime.now().isoformat(),
             "completed_at": None,
             "exit_code": 0,
             "stdout": "",
             "stderr": "",
-            "tool_versions": self.tool_manager.get_current_versions()
+            "checks": [],
+            "continue_on_error": bool(step_config.get("continue_on_error", False)),
+            "tool_versions": self.tool_manager.get_current_versions(),
         }
+        self._publish_event({
+            "type": "step_start",
+            "index": step_index,
+            "name": step_name,
+            "kind": step_kind,
+            "started_at": step_result["started_at"],
+        })
 
         step_start_time = time.time()
-
-        # Audit log command execution (hash only for security)
-        command_hash = hashlib.sha256(step_command.encode()).hexdigest()[:16]
-        self.logger.audit(
-            "step_start",
-            step=step_name,
-            command_hash=command_hash,
-            timeout_seconds=step_timeout
-        )
+        self._audit_step_start(step_name, step_command, step_timeout)
 
         try:
-            env = self._prepare_environment()
-            self._write_bento_files(env)
-
-            # Execute command as bash script
-            process = subprocess.Popen(
-                ['bash', '-c', step_command],
-                cwd=self.workspace_dir,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-
-            # Stream stdout/stderr in real time via reader threads
-            stdout_lines = []
-            stderr_lines = []
-
-            # Build publish callbacks for log streaming
-            stdout_publish = None
-            stderr_publish = None
-            if self.log_publisher:
-                stdout_publish = lambda line, _sn=step_name: self.log_publisher.publish_line(_sn, 'stdout', line)
-                stderr_publish = lambda line, _sn=step_name: self.log_publisher.publish_line(_sn, 'stderr', line)
-
-            stdout_thread = threading.Thread(
-                target=self._stream_pipe,
-                args=(process.stdout, lambda line: logger.info(f"[{step_name}] {line}"), stdout_lines, stdout_publish),
-                daemon=True,
-            )
-            stderr_thread = threading.Thread(
-                target=self._stream_pipe,
-                args=(process.stderr, lambda line: logger.warning(f"[{step_name}] {line}"), stderr_lines, stderr_publish),
-                daemon=True,
-            )
-            stdout_thread.start()
-            stderr_thread.start()
-
-            try:
-                process.wait(timeout=step_timeout)
-                # Wait for reader threads to drain remaining output
-                stdout_thread.join(timeout=5)
-                stderr_thread.join(timeout=5)
-
-                stdout = "".join(stdout_lines)
-                stderr = "".join(stderr_lines)
-
-                step_result["exit_code"] = process.returncode
-                step_result["stdout"] = stdout[:10000]  # Limit to 10KB
-                step_result["stderr"] = stderr[:10000]
-
-                if process.returncode != 0:
-                    step_result["status"] = "failed"
-                    logger.error(f"Step '{step_name}' failed with exit code {process.returncode}")
-
-                    # Audit log step failure
-                    self.logger.audit(
-                        "step_failed",
-                        step=step_name,
-                        exit_code=process.returncode,
-                        duration_seconds=time.time() - step_start_time
-                    )
-                else:
-                    logger.info(f"Step '{step_name}' completed successfully")
-
-                    # Audit log step success
-                    self.logger.audit(
-                        "step_success",
-                        step=step_name,
-                        exit_code=0,
-                        duration_seconds=time.time() - step_start_time
-                    )
-
-            except subprocess.TimeoutExpired:
-                process.kill()
-                stdout_thread.join(timeout=5)
-                stderr_thread.join(timeout=5)
-                stdout = "".join(stdout_lines)
-                stderr = "".join(stderr_lines)
-                step_result["status"] = "timeout"
-                step_result["exit_code"] = -1
-                step_result["stdout"] = stdout[:10000]
-                step_result["stderr"] = (stderr[:10000]) + "\n\nStep timeout exceeded"
-                logger.error(f"Step '{step_name}' timed out after {step_timeout} seconds")
-
-                # Audit log step timeout
-                self.logger.audit(
-                    "step_timeout",
-                    step=step_name,
-                    timeout_seconds=step_timeout,
-                    duration_seconds=time.time() - step_start_time
-                )
-
+            self._run_step_process(step_name, step_command, step_index, step_timeout, step_result)
         except Exception as e:
             step_result["status"] = "failed"
             step_result["exit_code"] = -1
             step_result["stderr"] = f"Exception during execution: {str(e)}"
             logger.exception(f"Exception executing step '{step_name}'")
-
-            # Audit log step exception
             self.logger.audit(
-                "step_exception",
-                step=step_name,
-                error=str(e),
-                duration_seconds=time.time() - step_start_time
+                "step_exception", step=step_name, error=str(e),
+                duration_seconds=time.time() - step_start_time,
             )
 
+        self._apply_failed_checks(step_result)
         step_result["completed_at"] = datetime.now().isoformat()
+        self._publish_event({
+            "type": "step_end",
+            "index": step_index,
+            "status": step_result["status"],
+            "exit_code": step_result["exit_code"],
+            "completed_at": step_result["completed_at"],
+            "tool_versions": step_result["tool_versions"],
+        })
         return step_result
 
-    def install_dependencies(self):
-        """Install Python and Node.js dependencies if requirements files exist"""
+    def _apply_step_tool_versions(self, step_config):
+        tools = step_config.get("tools") or {}
+        if "terraform_version" in tools:
+            self.tool_manager.set_terraform_version(tools["terraform_version"])
+            self.logger.audit("tool_version_set", tool="terraform", version=tools["terraform_version"], scope="step")
+        if "opentofu_version" in tools:
+            self.tool_manager.set_opentofu_version(tools["opentofu_version"])
+            self.logger.audit("tool_version_set", tool="opentofu", version=tools["opentofu_version"], scope="step")
+
+    def _audit_step_start(self, step_name, step_command, step_timeout):
+        import hashlib
+
+        # Audit log command execution (hash only for security)
+        command_hash = hashlib.sha256(step_command.encode()).hexdigest()[:16]
+        self.logger.audit(
+            "step_start", step=step_name, command_hash=command_hash, timeout_seconds=step_timeout
+        )
+
+    def _publish_event(self, payload):
+        if self.log_publisher is None:
+            return
+        try:
+            self.log_publisher.publish_event(payload)
+        except Exception:
+            logger.debug("Failed to publish %s event", payload.get("type"))
+
+    def _make_publish_fn(self, step_name, step_index, stream, step_result):
+        """Per-stream callback: publish the line and, on stdout, detect check lines."""
+        if self.log_publisher is None and stream != "stdout":
+            return None
+
+        def publish(line):
+            if stream == "stdout":
+                check = parse_check_line(line)
+                if check is not None:
+                    step_result["checks"].append(check.to_payload())
+                    self._publish_event({"type": "step_check", "index": step_index, "check": check.to_payload()})
+            if self.log_publisher is not None:
+                self.log_publisher.publish_line(step_name, stream, line, step_index=step_index)
+
+        return publish
+
+    def _run_step_process(self, step_name, step_command, step_index, step_timeout, step_result):
+        import threading
+
+        env = self._prepare_environment()
+        self._write_bento_files(env)
+        step_start_time = time.time()
+
+        process = subprocess.Popen(
+            [*STEP_SHELL, step_command],
+            cwd=self.workspace_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        stdout_lines, stderr_lines = [], []
+        stdout_thread = threading.Thread(
+            target=self._stream_pipe,
+            args=(
+                process.stdout,
+                lambda line: logger.info(f"[{step_name}] {line}"),
+                stdout_lines,
+                self._make_publish_fn(step_name, step_index, "stdout", step_result),
+            ),
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=self._stream_pipe,
+            args=(
+                process.stderr,
+                lambda line: logger.warning(f"[{step_name}] {line}"),
+                stderr_lines,
+                self._make_publish_fn(step_name, step_index, "stderr", step_result),
+            ),
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        try:
+            process.wait(timeout=step_timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            process.kill()
+            timed_out = True
+        stdout_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+
+        step_result["stdout"] = "".join(stdout_lines)[:10000]  # Limit to 10KB
+        step_result["stderr"] = "".join(stderr_lines)[:10000]
+        duration = time.time() - step_start_time
+
+        if timed_out:
+            step_result["status"] = "timeout"
+            step_result["exit_code"] = -1
+            step_result["stderr"] += "\n\nStep timeout exceeded"
+            logger.error(f"Step '{step_name}' timed out after {step_timeout} seconds")
+            self.logger.audit(
+                "step_timeout", step=step_name, timeout_seconds=step_timeout, duration_seconds=duration
+            )
+            return
+
+        step_result["exit_code"] = process.returncode
+        if process.returncode != 0:
+            step_result["status"] = "failed"
+            logger.error(f"Step '{step_name}' failed with exit code {process.returncode}")
+            self.logger.audit(
+                "step_failed", step=step_name, exit_code=process.returncode, duration_seconds=duration
+            )
+        else:
+            logger.info(f"Step '{step_name}' completed successfully")
+            self.logger.audit("step_success", step=step_name, exit_code=0, duration_seconds=duration)
+
+    @staticmethod
+    def _apply_failed_checks(step_result):
+        """A `status=failed` check fails an otherwise-successful step."""
+        if step_result["status"] != "success":
+            return
+        failed = next((c for c in step_result["checks"] if c["status"] == "failed"), None)
+        if failed is not None:
+            step_result["status"] = "failed"
+            step_result["failed_by_check"] = failed["name"]
+            logger.error(f"Step '{step_result['name']}' failed by check '{failed['name']}'")
+
+    def install_dependencies(self, first_index=1):
+        """Install Python and Node.js dependencies if requirements files exist.
+        Steps are numbered from ``first_index`` to match the reported plan."""
         results = []
+        index = first_index
 
         # Install Python dependencies
         requirements_file = Path(self.workspace_dir) / "requirements.txt"
@@ -854,9 +789,11 @@ class WorkflowExecutor:
             logger.info("Installing Python dependencies from requirements.txt")
             result = self.execute_step(
                 "Install Python dependencies",
-                "pip install --no-cache-dir -r requirements.txt"
+                "pip install --no-cache-dir -r requirements.txt",
+                step_index=index, step_kind=KIND_DEPENDENCY,
             )
             results.append(result)
+            index += 1
             if result["status"] != "success":
                 return results  # Stop if pip install fails
 
@@ -866,7 +803,8 @@ class WorkflowExecutor:
             logger.info("Installing Node.js dependencies from package.json")
             result = self.execute_step(
                 "Install Node.js dependencies",
-                "npm install --production"
+                "npm install --production",
+                step_index=index, step_kind=KIND_DEPENDENCY,
             )
             results.append(result)
             if result["status"] != "success":
@@ -903,6 +841,68 @@ def _inject_clone_credentials(repo_url: str, token: str | None, vcs_type: str) -
         netloc = f"{netloc}:{parts.port}"
 
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _fail(result: dict, error: str) -> None:
+    result["error"] = error
+    result["status"] = "failed"
+
+
+def _dict_steps(steps):
+    for step in steps:
+        if isinstance(step, dict):
+            yield step
+        else:
+            logger.warning("Encountered invalid workflow step entry; expected object")
+
+
+def _last_index(step_results):
+    return step_results[-1].get("index") if step_results else None
+
+
+def _publish_event(log_publisher, payload: dict) -> None:
+    if log_publisher is None:
+        return
+    try:
+        log_publisher.publish_event(payload)
+    except Exception:
+        logger.debug("Failed to publish %s event", payload.get("type"))
+
+
+def _step_start_event(index: int, name: str, kind: str) -> dict:
+    return {
+        "type": "step_start",
+        "index": index,
+        "name": name,
+        "kind": kind,
+        "started_at": datetime.now().isoformat(),
+    }
+
+
+def _step_end_event(index: int, status: str, exit_code=None, tool_versions=None) -> dict:
+    return {
+        "type": "step_end",
+        "index": index,
+        "status": status,
+        "exit_code": exit_code,
+        "completed_at": datetime.now().isoformat(),
+        "tool_versions": tool_versions or {},
+    }
+
+
+def _write_source_files(workspace_dir: str, files: list) -> str | None:
+    """Materialize Bento-managed workflow files. Returns an error string if any
+    path escapes the workspace."""
+    root = Path(workspace_dir).resolve()
+    for entry in files:
+        rel = str(entry.get("path") or "")
+        target = (root / rel).resolve()
+        if not rel or os.path.isabs(rel) or root not in target.parents:
+            return f"Unsafe source file path rejected: '{rel}'"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(entry.get("content") or "")
+    logger.info(f"Wrote {len(files)} source file(s) to workspace")
+    return None
 
 
 class WorkflowRunner:
@@ -1019,9 +1019,11 @@ class WorkflowRunner:
             logger.error(f"Failed to post completion: {e}")
 
     def process_job(self, job: dict) -> None:
-        """Process workflow job"""
+        """Process a workflow job: set up the workspace, report the step plan to
+        Bentra, execute the steps, and post the completion result."""
         workspace_dir = None
         log_publisher = None
+        heartbeat = None
         # Use .get() for all job fields to avoid KeyError on malformed API responses
         result = {
             "execution_id": job.get("execution_id"),
@@ -1034,6 +1036,7 @@ class WorkflowRunner:
             "completed_at": None,
             "steps": [],
             "error": "",
+            "failed_step_index": None,
             "submitted_by": {},
             "approved_by": {},
             "timestamps": {},
@@ -1047,7 +1050,6 @@ class WorkflowRunner:
             heartbeat = ActiveHeartbeat(self._session, BENTRA_API_URL, RUNNER_INSTANCE_ID, __version__, str(job_id))
             heartbeat.start()
 
-            # Create structured logger for this execution
             execution_logger = StructuredLogger(
                 name="WorkflowRunner",
                 execution_id=result["execution_id"],
@@ -1056,7 +1058,6 @@ class WorkflowRunner:
                 deployment_id=result["deployment_id"]
             )
 
-            # Create log publisher for real-time streaming
             if LOG_STREAMING_ENABLED:
                 log_publisher = LogPublisher(
                     BENTRA_API_URL,
@@ -1065,91 +1066,21 @@ class WorkflowRunner:
                     attempt=1,
                 )
 
-            # Audit log workflow received
             execution_logger.audit("workflow_received", attempt_number=1)
+            _publish_event(log_publisher, _step_start_event(0, SETUP_STEP_NAME, "setup"))
 
-            # Create temporary workspace
             workspace_dir = tempfile.mkdtemp(prefix="workflow_")
             logger.info(f"Created workspace: {workspace_dir}")
 
-            # Fetch clone token via API (vcs_connector may be null for public repos)
-            clone_token = None
-            vcs_connector = job.get("vcs_connector")
-            if vcs_connector:
-                connector_id = vcs_connector.get("id")
-                auth_type = vcs_connector.get("auth_type")
-                execution_logger.audit(
-                    "vcs_credentials_fetch_start",
-                    connector_id=connector_id,
-                    auth_type=auth_type
-                )
-
-                try:
-                    clone_token = self.vcs_credentials_client.fetch_token(
-                        connector_id, run_id=str(job_id)
-                    )
-                    execution_logger.audit(
-                        "vcs_credentials_fetch_success",
-                        connector_id=connector_id,
-                        auth_type=auth_type
-                    )
-                except Exception as e:
-                    result["error"] = (
-                        "Failed to fetch VCS credentials "
-                        f"(connector_id={connector_id}, auth_type={auth_type}): {e}"
-                    )
-                    result["status"] = "failed"
-                    execution_logger.audit(
-                        "vcs_credentials_fetch_failed",
-                        connector_id=connector_id,
-                        auth_type=auth_type,
-                        error=str(e)
-                    )
-                    return
-
-            # Clone repository
-            vcs_type = vcs_connector.get("vcs_type", "github") if vcs_connector else "github"
-            clone_success = self.clone_repository(
-                job["repo"]["url"],
-                job["repo"]["branch"],
-                clone_token,
-                workspace_dir,
-                vcs_type=vcs_type,
-                execution_logger=execution_logger
-            )
-
-            if not clone_success:
-                result["error"] = "Failed to clone repository after 3 attempts"
-                result["status"] = "failed"
+            workflow_file_path = self._prepare_workspace(job, workspace_dir, execution_logger, result)
+            if workflow_file_path is None:
                 return
 
-            # Load workflow YAML. Bento sends the path under `repo`; older control
-            # planes sent it at the top level.
-            workflow_file_path = (
-                (job.get("repo") or {}).get("workflow_file_path")
-                or job.get("workflow_file_path")
-                or DEFAULT_WORKFLOW_FILE_PATH
-            )
-            workflow = self.load_workflow(workspace_dir, workflow_file_path)
-
-            if not workflow:
-                result["error"] = (
-                    f"Failed to load or parse workflow YAML file at '{workflow_file_path}'"
-                )
-                result["status"] = "failed"
+            loaded = self._load_and_plan(workspace_dir, workflow_file_path, log_publisher, result)
+            if loaded is None:
                 return
-            if not isinstance(workflow, dict):
-                result["error"] = "Invalid workflow YAML format: expected top-level object"
-                result["status"] = "failed"
-                return
+            workflow, plan = loaded
 
-            steps = workflow.get("steps")
-            if not isinstance(steps, list):
-                result["error"] = "Invalid workflow YAML format: 'steps' must be a list"
-                result["status"] = "failed"
-                return
-
-            # Initialize executor with full workflow config
             executor = WorkflowExecutor(
                 workspace_dir,
                 job.get("form_data", {}),
@@ -1160,95 +1091,30 @@ class WorkflowRunner:
                 log_publisher=log_publisher,
             )
 
-            # Setup workflow-level tool versions
-            tool_setup_result = executor.setup_workflow_tools()
-            if tool_setup_result["errors"]:
-                result["error"] = f"Tool setup failed: {', '.join(tool_setup_result['errors'])}"
-                result["status"] = "failed"
-                result["tool_setup"] = tool_setup_result
-                result["completed_at"] = datetime.now().isoformat()
+            if not self._finish_setup(executor, job_id, log_publisher, result):
                 return
 
-            # Track tool versions in result
-            result["tool_versions"] = tool_setup_result
-
-            # Install dependencies
-            result["status"] = "running"
-            dependency_steps = executor.install_dependencies()
+            first_index = first_workflow_index(plan)
+            dependency_steps = executor.install_dependencies(first_index=1)
             result["steps"].extend(dependency_steps)
-
-            # Check if dependency installation failed
-            openbao_secrets = {}
             if any(step["status"] != "success" for step in dependency_steps):
                 result["error"] = "Dependency installation failed"
                 result["status"] = "failed"
-                result["completed_at"] = datetime.now().isoformat()
+                result["failed_step_index"] = _last_index(dependency_steps)
             else:
-                # Resolved variables come from Bentra, scoped to this run. The
-                # runner never contacts the secret store directly.
-                try:
-                    openbao_secrets = self.secrets_client.fetch_run_secrets(job_id)
-                except RuntimeError as e:
-                    result["error"] = f"Secret fetch failed: {e}"
-                    result["status"] = "failed"
+                self._run_workflow_steps(executor, workflow["steps"], first_index, log_publisher, result)
 
-                if result["status"] != "failed":
-                    executor.openbao_secrets = openbao_secrets
-
-                    # Execute workflow steps
-                    overall_timeout = executor.timeout
-                    start_time = time.time()
-                    executed_steps_count = 0
-
-                    for step in steps:
-                        if not isinstance(step, dict):
-                            logger.warning("Encountered invalid workflow step entry; expected object")
-                            continue
-
-                        # Check overall timeout
-                        elapsed = time.time() - start_time
-                        if elapsed > overall_timeout:
-                            result["error"] = f"Workflow execution exceeded timeout of {overall_timeout} seconds"
-                            result["status"] = "timeout"
-                            break
-
-                        step_name = step.get("name", "Unnamed step")
-                        step_command = step.get("run", "")
-
-                        if not step_command:
-                            logger.warning(f"Step '{step_name}' has no 'run' command, skipping")
-                            continue
-
-                        # Pass step config for per-step tool versions
-                        executed_steps_count += 1
-                        step_result = executor.execute_step(step_name, step_command, step_config=step)
-                        result["steps"].append(step_result)
-
-                        # Stop on first failure (fail-fast)
-                        if step_result["status"] != "success":
-                            result["error"] = f"Step '{step_name}' {step_result['status']}"
-                            result["status"] = step_result["status"]
-                            break
-
-                    if result["status"] != "failed" and result["status"] != "timeout":
-                        if executed_steps_count == 0:
-                            result["error"] = "Workflow contains no executable steps with a 'run' command"
-                            result["status"] = "failed"
-                        else:
-                            result["status"] = "success"
-
-                result["completed_at"] = datetime.now().isoformat()
-                logger.info(f"Workflow execution completed with status: {result['status']}")
-
-                if result["status"] == "success":
-                    execution_logger.audit("workflow_success", total_steps=len(result["steps"]))
-                else:
-                    execution_logger.audit(
-                        "workflow_failed",
-                        status=result["status"],
-                        error=result["error"],
-                        total_steps=len(result["steps"])
-                    )
+            result["completed_at"] = datetime.now().isoformat()
+            logger.info(f"Workflow execution completed with status: {result['status']}")
+            if result["status"] == "success":
+                execution_logger.audit("workflow_success", total_steps=len(result["steps"]))
+            else:
+                execution_logger.audit(
+                    "workflow_failed",
+                    status=result["status"],
+                    error=result["error"],
+                    total_steps=len(result["steps"])
+                )
 
         except Exception as e:
             logger.exception("Unexpected error during workflow execution")
@@ -1257,7 +1123,8 @@ class WorkflowRunner:
             result["completed_at"] = datetime.now().isoformat()
 
         finally:
-            heartbeat.stop()
+            if heartbeat is not None:
+                heartbeat.stop()
 
             # Ensure completed_at is always set (early returns may skip it)
             if result.get("completed_at") is None:
@@ -1266,22 +1133,8 @@ class WorkflowRunner:
             # Track job outcome for ephemeral mode
             self.last_job_success = result["status"] == "success"
 
-            # Close log publisher (flushes remaining lines, sends stream_end).
-            # Map internal statuses (e.g., "running") to the valid API values.
             if log_publisher is not None:
-                _valid_statuses = {"success", "failed", "timeout"}
-                _stream_status = result["status"] if result["status"] in _valid_statuses else "failed"
-                # Runner-level failures (credentials, clone, YAML, tool setup, secret
-                # fetch) never produce step output — surface the reason in the run log.
-                if _stream_status != "success" and result["error"]:
-                    try:
-                        log_publisher.publish_line("Runner", "stderr", result["error"])
-                    except Exception:
-                        pass
-                try:
-                    log_publisher.close(status=_stream_status)
-                except Exception:
-                    pass
+                self._close_log_stream(log_publisher, result)
 
             # Cleanup workspace
             if workspace_dir and os.path.exists(workspace_dir):
@@ -1297,6 +1150,178 @@ class WorkflowRunner:
                 self.post_completion(_job_id, result)
             except Exception as e:
                 logger.error(f"Failed to post completion: {e}")
+
+    # -- process_job helpers ---------------------------------------------------
+
+    def _prepare_workspace(self, job, workspace_dir, execution_logger, result):
+        """Populate the workspace from the job's source (Bento-managed files) or
+        by cloning its VCS repo. Returns the workflow file path, or None on failure
+        (with result["error"] set)."""
+        source = job.get("source")
+        if source:
+            error = _write_source_files(workspace_dir, source.get("files") or [])
+            if error:
+                _fail(result, error)
+                return None
+            return source.get("workflow_file_path") or DEFAULT_WORKFLOW_FILE_PATH
+
+        clone_token = None
+        vcs_connector = job.get("vcs_connector")
+        if vcs_connector:
+            connector_id = vcs_connector.get("id")
+            auth_type = vcs_connector.get("auth_type")
+            execution_logger.audit(
+                "vcs_credentials_fetch_start", connector_id=connector_id, auth_type=auth_type
+            )
+            try:
+                clone_token = self.vcs_credentials_client.fetch_token(
+                    connector_id, run_id=str(job["job_id"])
+                )
+                execution_logger.audit(
+                    "vcs_credentials_fetch_success", connector_id=connector_id, auth_type=auth_type
+                )
+            except Exception as e:
+                execution_logger.audit(
+                    "vcs_credentials_fetch_failed",
+                    connector_id=connector_id, auth_type=auth_type, error=str(e),
+                )
+                _fail(result, (
+                    "Failed to fetch VCS credentials "
+                    f"(connector_id={connector_id}, auth_type={auth_type}): {e}"
+                ))
+                return None
+
+        vcs_type = vcs_connector.get("vcs_type", "github") if vcs_connector else "github"
+        clone_success = self.clone_repository(
+            job["repo"]["url"],
+            job["repo"]["branch"],
+            clone_token,
+            workspace_dir,
+            vcs_type=vcs_type,
+            execution_logger=execution_logger
+        )
+        if not clone_success:
+            _fail(result, "Failed to clone repository after 3 attempts")
+            return None
+
+        # Bento sends the path under `repo`; older control planes sent it at the top level.
+        return (
+            (job.get("repo") or {}).get("workflow_file_path")
+            or job.get("workflow_file_path")
+            or DEFAULT_WORKFLOW_FILE_PATH
+        )
+
+    def _load_and_plan(self, workspace_dir, workflow_file_path, log_publisher, result):
+        """Parse the workflow YAML, build the step plan and submit it to Bentra.
+        Returns (workflow, plan) or None on failure / veto."""
+        workflow = self.load_workflow(workspace_dir, workflow_file_path)
+        if not workflow:
+            _fail(result, f"Failed to load or parse workflow YAML file at '{workflow_file_path}'")
+            return None
+        if not isinstance(workflow, dict):
+            _fail(result, "Invalid workflow YAML format: expected top-level object")
+            return None
+        if not isinstance(workflow.get("steps"), list):
+            _fail(result, "Invalid workflow YAML format: 'steps' must be a list")
+            return None
+
+        plan = build_step_plan(workflow, workspace_dir)
+        if log_publisher is not None:
+            ok, reason = log_publisher.publish_plan(plan)
+            if not ok:
+                _fail(result, f"Control plane rejected step plan: {reason}")
+                return None
+        return workflow, plan
+
+    def _finish_setup(self, executor, job_id, log_publisher, result):
+        """Tool versions + run secrets close out the "Set up job" step."""
+        tool_setup_result = executor.setup_workflow_tools()
+        if tool_setup_result["errors"]:
+            result["tool_setup"] = tool_setup_result
+            _fail(result, f"Tool setup failed: {', '.join(tool_setup_result['errors'])}")
+            return False
+        result["tool_versions"] = tool_setup_result
+
+        # Resolved variables come from Bentra, scoped to this run. The runner
+        # never contacts the secret store directly.
+        try:
+            executor.openbao_secrets = self.secrets_client.fetch_run_secrets(job_id)
+        except RuntimeError as e:
+            _fail(result, f"Secret fetch failed: {e}")
+            return False
+
+        result["status"] = "running"
+        _publish_event(log_publisher, _step_end_event(0, "success", tool_versions=tool_setup_result))
+        return True
+
+    def _run_workflow_steps(self, executor, steps, first_index, log_publisher, result):
+        """Execute workflow.yml steps in order. Fail-fast unless a failed step
+        declares continue_on_error; the run is still reported failed."""
+        overall_timeout = executor.timeout
+        start_time = time.time()
+        executed_steps_count = 0
+        run_failed_by = None
+
+        for offset, step in enumerate(_dict_steps(steps)):
+            index = first_index + offset
+            if time.time() - start_time > overall_timeout:
+                result["error"] = f"Workflow execution exceeded timeout of {overall_timeout} seconds"
+                result["status"] = "timeout"
+                return
+
+            step_name = step.get("name") or "Unnamed step"
+            step_command = step.get("run", "")
+            if not step_command:
+                logger.warning(f"Step '{step_name}' has no 'run' command, skipping")
+                _publish_event(log_publisher, _step_end_event(index, "skipped"))
+                continue
+
+            executed_steps_count += 1
+            step_result = executor.execute_step(
+                step_name, step_command, step_config=step, step_index=index, step_kind=KIND_WORKFLOW
+            )
+            result["steps"].append(step_result)
+            if step_result["status"] == "success":
+                continue
+
+            failure = f"Step '{step_name}' {step_result['status']}"
+            if step_result.get("continue_on_error") and step_result["status"] != "timeout":
+                logger.warning(f"{failure} (continue_on_error)")
+                run_failed_by = run_failed_by or (failure, index)
+                continue
+            result["error"] = failure
+            result["status"] = step_result["status"]
+            result["failed_step_index"] = index
+            return
+
+        if executed_steps_count == 0:
+            _fail(result, "Workflow contains no executable steps with a 'run' command")
+        elif run_failed_by is not None:
+            result["error"], result["failed_step_index"] = run_failed_by
+            result["status"] = "failed"
+        else:
+            result["status"] = "success"
+
+    @staticmethod
+    def _close_log_stream(log_publisher, result):
+        """Publish the failure reason (tagged to the responsible step) and stream_end."""
+        _valid_statuses = {"success", "failed", "timeout"}
+        stream_status = result["status"] if result["status"] in _valid_statuses else "failed"
+        try:
+            if stream_status != "success" and result["error"]:
+                index = result.get("failed_step_index")
+                if index is None:
+                    # Failure happened during setup: attribute it to "Set up job".
+                    log_publisher.publish_line(SETUP_STEP_NAME, "stderr", result["error"], step_index=0)
+                    log_publisher.publish_event(_step_end_event(0, "failed"))
+                else:
+                    log_publisher.publish_line("Runner", "stderr", result["error"], step_index=index)
+        except Exception:
+            pass
+        try:
+            log_publisher.close(status=stream_status)
+        except Exception:
+            pass
 
     def start_consuming(self):
         """Start consuming jobs from Bentra API (continuous mode)"""

@@ -5,6 +5,45 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-09-19
+
+### Added
+- Step lifecycle reporting. The runner now tells Bentra what it is about to do and
+  how it is going, so the run page can show a live step pipeline:
+  - `step_start` for a synthetic **"Set up job"** step (index 0) as soon as the job
+    is picked up, covering credentials, clone / local source, YAML parse, tool
+    setup and the run-secrets fetch;
+  - `steps_planned` with the full plan (setup, dependency installs, one entry per
+    `workflow.yml` step with its `run:` command) right after the YAML is parsed;
+  - `step_start` / `step_end` (status, exit code, timestamps, tool versions)
+    around every step, and `step_index` on every streamed log line.
+- **Plan acknowledgement.** The `steps_planned` response is Bentra's proceed/veto
+  signal: `200 {"proceed": true}` continues, anything else (or `proceed: false`)
+  fails the run with the reason before any step executes.
+- **Checks.** A step can report an annotation by printing
+  `::bentra-check status=<passed|failed|warning|info>,name=<name>[,key=value…]::<message>`
+  on stdout (escape `,` as `%2C` and `::` as `%3A%3A` inside values). Checks are
+  forwarded as `step_check` events and included in the completion payload. A
+  `status=failed` check fails the step even when the command exits 0.
+- Per-step `continue_on_error: true` in `workflow.yml`: the step is still reported
+  failed and the run result is failed, but later steps keep running.
+- Bento-managed (local) workflows: the `source.files` block in the job payload is
+  now materialized into the workspace instead of being ignored. Paths that escape
+  the workspace are rejected.
+
+### Changed (breaking)
+- **Strict shell.** Steps run under `bash --noprofile --norc -eo pipefail` instead of
+  `bash -c`, so any failing command — including inside a pipeline — fails the step.
+  Scripts that relied on lenient bash (e.g. `grep` returning 1 on no match) must
+  handle that explicitly (`|| true`).
+- Run secrets are fetched during "Set up job", before dependency installs (they
+  used to be fetched after). Secret-fetch failures therefore stop the run before
+  `pip`/`npm` run.
+- **Requires a Bentra control plane that accepts the step messages** on
+  `POST /api/v1/runner/runs/<id>/logs/`.
+- `LogPublisher` moved to `runners/log_publisher.py`; events and lines share one
+  ordered queue.
+
 ## [0.4.0] - 2026-09-19
 
 ### Changed (breaking)
