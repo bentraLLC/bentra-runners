@@ -18,10 +18,3 @@ data:
 
   # Pushgateway URL for ephemeral job metrics
   PUSHGATEWAY_URL: "http://prometheus-pushgateway.monitoring.svc.cluster.local:9091"
-
-  # OpenBao (Vault-compatible) settings
-  OPENBAO_ADDR: "http://openbao.bento-dev.svc.cluster.local:8200"
-  OPENBAO_AUTH_METHOD: "kubernetes"
-  OPENBAO_K8S_AUTH_PATH: "kubernetes"
-  OPENBAO_K8S_ROLE: "workflow-runner"
-  OPENBAO_K8S_TOKEN_FILE: "/var/run/secrets/kubernetes.io/serviceaccount/token"

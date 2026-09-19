@@ -65,7 +65,7 @@ def _run(job, load_workflow_return, log_streaming=False, log_publisher_cls=None)
     patches = [
         patch("worker.LOG_STREAMING_ENABLED", log_streaming),
         patch("worker.WorkflowExecutor", return_value=_mock_executor()),
-        patch("worker.ensure_openbao_token_in_env", return_value=None),
+        patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
     ]
     if log_publisher_cls is not None:
         patches.append(patch("worker.LogPublisher", log_publisher_cls))
@@ -129,6 +129,106 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
         self.assertEqual(stream, "stderr")
         self.assertIn("nope/wf.yml", content)
         publisher.close.assert_called_once_with(status="failed")
+
+    def test_secret_fetch_failure_fails_job_and_is_published(self):
+        publisher = MagicMock()
+        publisher_cls = MagicMock(return_value=publisher)
+
+        runner = WorkflowRunner()
+        runner.post_completion = MagicMock()
+        runner.clone_repository = MagicMock(return_value=True)
+        runner.load_workflow = MagicMock(
+            return_value={"steps": [{"name": "Init", "run": "echo hi"}]}
+        )
+        executor = _mock_executor()
+        # A dependency step ran before the secret fetch, so result["steps"] is non-empty.
+        executor.install_dependencies.return_value = [
+            {"name": "Install deps", "status": "success", "stdout": "", "stderr": ""}
+        ]
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", True),
+            patch("worker.LogPublisher", publisher_cls),
+            patch("worker.WorkflowExecutor", return_value=executor),
+            patch.object(
+                runner.secrets_client, "fetch_run_secrets",
+                side_effect=RuntimeError("Run not authorized for secrets: job-1"),
+            ),
+        ):
+            runner.process_job(_build_job())
+
+        posted = runner.post_completion.call_args.args[1]
+        self.assertEqual(posted["status"], "failed")
+        self.assertIn("Secret fetch failed", posted["error"])
+        executor.execute_step.assert_not_called()
+
+        published = [c.args for c in publisher.publish_line.call_args_list]
+        self.assertTrue(
+            any(stream == "stderr" and "Secret fetch failed" in content
+                for _step, stream, content in published),
+            published,
+        )
+
+    def test_step_failure_reason_is_also_published(self):
+        publisher = MagicMock()
+        publisher_cls = MagicMock(return_value=publisher)
+
+        runner = WorkflowRunner()
+        runner.post_completion = MagicMock()
+        runner.clone_repository = MagicMock(return_value=True)
+        runner.load_workflow = MagicMock(
+            return_value={"steps": [{"name": "Boom", "run": "exit 1"}]}
+        )
+        executor = _mock_executor()
+        executor.execute_step.return_value = {
+            "name": "Boom", "status": "failed", "started_at": "", "completed_at": "",
+            "exit_code": 1, "stdout": "", "stderr": "", "tool_versions": {},
+        }
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", True),
+            patch("worker.LogPublisher", publisher_cls),
+            patch("worker.WorkflowExecutor", return_value=executor),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
+        ):
+            runner.process_job(_build_job())
+
+        published = [c.args for c in publisher.publish_line.call_args_list]
+        self.assertIn(("Runner", "stderr", "Step 'Boom' failed"), published)
+
+
+class StepEnvironmentScrubTests(unittest.TestCase):
+    def test_runner_and_secret_store_credentials_never_reach_steps(self):
+        from worker import child_env_base
+
+        with patch.dict(
+            "os.environ",
+            {
+                "BENTRA_RUNNER_TOKEN": "rnr_secret",
+                "BENTRA_API_URL": "http://bento:8000",
+                "OPENBAO_TOKEN": "s.abc",
+                "BAO_ADDR": "http://bao",
+                "VAULT_TOKEN": "v",
+                "PATH": "/usr/bin",
+            },
+            clear=True,
+        ):
+            env = child_env_base()
+
+        self.assertEqual(env, {"BENTRA_API_URL": "http://bento:8000", "PATH": "/usr/bin"})
+
+    def test_workflow_executor_step_env_uses_scrubbed_base(self):
+        import tempfile
+
+        from worker import WorkflowExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = WorkflowExecutor(tmp, {"region": "us"}, workflow_config={})
+            executor.openbao_secrets = {"DB_PASS": "s3cret"}
+            with patch.dict("os.environ", {"BENTRA_RUNNER_TOKEN": "rnr_secret"}):
+                env = executor._prepare_environment()
+
+        self.assertNotIn("BENTRA_RUNNER_TOKEN", env)
+        self.assertEqual(env["REGION"], "us")
+        self.assertEqual(env["DB_PASS"], "s3cret")
 
     def test_successful_run_does_not_publish_setup_error(self):
         publisher = MagicMock()

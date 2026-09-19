@@ -78,7 +78,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
             patch("worker.WorkflowExecutor") as mock_executor_class,
-            patch("worker.ensure_openbao_token_in_env", return_value=None),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
         ):
             mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
             runner.process_job(job)
@@ -118,7 +118,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
             patch("worker.WorkflowExecutor") as mock_executor_class,
-            patch("worker.ensure_openbao_token_in_env", return_value=None),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
         ):
             mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
             runner.process_job(job)
@@ -231,7 +231,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
             patch("worker.WorkflowExecutor") as mock_executor_class,
-            patch("worker.ensure_openbao_token_in_env", return_value=None),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
         ):
             mock_executor_class.return_value = self._make_mock_executor()
             runner.process_job(job)
@@ -253,7 +253,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
             patch("worker.WorkflowExecutor") as mock_executor_class,
-            patch("worker.ensure_openbao_token_in_env", return_value=None),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
         ):
             mock_executor_class.return_value = self._make_mock_executor()
             runner.process_job(job)
@@ -286,7 +286,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
             patch("worker.WorkflowExecutor") as mock_executor_class,
-            patch("worker.ensure_openbao_token_in_env", return_value=None),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
         ):
             mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
             runner.process_job(job)
@@ -319,7 +319,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
             patch("worker.WorkflowExecutor") as mock_executor_class,
-            patch("worker.ensure_openbao_token_in_env", return_value=None),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
         ):
             mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
             runner.process_job(job)
@@ -354,7 +354,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         with (
             patch("worker.LOG_STREAMING_ENABLED", False),
             patch("worker.WorkflowExecutor") as mock_executor_class,
-            patch("worker.ensure_openbao_token_in_env", return_value=None),
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
         ):
             mock_executor_class.return_value = self._make_mock_executor(fake_step_result)
             runner.process_job(job)

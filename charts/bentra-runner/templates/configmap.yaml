@@ -18,10 +18,3 @@ data:
   {{- if .Values.pushgateway.url }}
   PUSHGATEWAY_URL: {{ .Values.pushgateway.url | quote }}
   {{- end }}
-  {{- if .Values.openbao.addr }}
-  OPENBAO_ADDR: {{ .Values.openbao.addr | quote }}
-  OPENBAO_AUTH_METHOD: {{ .Values.openbao.authMethod | quote }}
-  OPENBAO_K8S_AUTH_PATH: {{ .Values.openbao.k8sAuthPath | quote }}
-  OPENBAO_K8S_ROLE: {{ .Values.openbao.k8sRole | quote }}
-  OPENBAO_K8S_TOKEN_FILE: "/var/run/secrets/kubernetes.io/serviceaccount/token"
-  {{- end }}

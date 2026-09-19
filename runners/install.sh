@@ -28,7 +28,7 @@ RUNNER_USER="bentra-runner"
 BASE_INSTALL_DIR="/opt/bentra-runner"
 BASE_CONFIG_DIR="/etc/bentra-runner"
 BASE_LOG_DIR="/var/log/bentra-runner"
-RUNNER_FILES=(worker.py requirements.txt openbao_auth.py vcs_credentials_client.py metrics.py)
+RUNNER_FILES=(worker.py process_worker.py requirements.txt secrets_client.py vcs_credentials_client.py metrics.py)
 
 TOKEN=""
 CONTROL_PLANE="https://app.bentra.io"

@@ -19,7 +19,7 @@ import yaml
 
 import requests
 
-from openbao_auth import ensure_openbao_token_in_env, fetch_variable_collection_secrets
+from secrets_client import SecretsClient
 from vcs_credentials_client import VCSCredentialsClient
 
 # Exit codes for ephemeral mode
@@ -50,6 +50,19 @@ LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() 
 
 # Canonical workflow definition path inside a cloned repo (must match the Bento control plane).
 DEFAULT_WORKFLOW_FILE_PATH = ".bento/workflow/workflow.yml"
+
+# Runner credentials that must never be visible to user-authored steps.
+_STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN"}
+_STEP_ENV_DENY_PREFIXES = ("OPENBAO_", "BAO_", "VAULT_")
+
+
+def child_env_base() -> dict:
+    """Copy of the runner's environment with runner/secret-store credentials removed."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _STEP_ENV_DENYLIST and not k.startswith(_STEP_ENV_DENY_PREFIXES)
+    }
 
 __version__ = os.getenv("RUNNER_VERSION", "dev")
 
@@ -577,7 +590,7 @@ class WorkflowExecutor:
 
     def _prepare_environment(self):
         """Prepare environment variables from form data"""
-        env = os.environ.copy()
+        env = child_env_base()
 
         # Inject BENTO_ system vars
         env['BENTO_EXECUTION_ID'] = str(self.execution_id or '')
@@ -911,6 +924,7 @@ class WorkflowRunner:
             api_url=BENTRA_API_URL,
             session=self._session,
         )
+        self.secrets_client = SecretsClient(api_url=BENTRA_API_URL, session=self._session)
 
     @staticmethod
     def _sanitize_secret(value, secret):
@@ -1071,7 +1085,9 @@ class WorkflowRunner:
                 )
 
                 try:
-                    clone_token = self.vcs_credentials_client.fetch_token(connector_id)
+                    clone_token = self.vcs_credentials_client.fetch_token(
+                        connector_id, run_id=str(job_id)
+                    )
                     execution_logger.audit(
                         "vcs_credentials_fetch_success",
                         connector_id=connector_id,
@@ -1133,14 +1149,6 @@ class WorkflowRunner:
                 result["status"] = "failed"
                 return
 
-            # Build openbao_data from job openbao field
-            openbao_info = job.get("openbao") or {}
-            openbao_data = {
-                "mount_point": openbao_info.get("mount_point", "bento"),
-                "variable_collection_ids": openbao_info.get("variable_collection_ids", []),
-                "workflow_variables": openbao_info.get("variables", []),
-            }
-
             # Initialize executor with full workflow config
             executor = WorkflowExecutor(
                 workspace_dir,
@@ -1176,21 +1184,15 @@ class WorkflowRunner:
                 result["status"] = "failed"
                 result["completed_at"] = datetime.now().isoformat()
             else:
-                # Ensure OpenBao token is present for workflow steps (JWT exchange if configured)
-                auth_err = ensure_openbao_token_in_env()
-                if auth_err:
-                    result["error"] = f"OpenBao auth failed: {auth_err}"
+                # Resolved variables come from Bentra, scoped to this run. The
+                # runner never contacts the secret store directly.
+                try:
+                    openbao_secrets = self.secrets_client.fetch_run_secrets(job_id)
+                except RuntimeError as e:
+                    result["error"] = f"Secret fetch failed: {e}"
                     result["status"] = "failed"
-                else:
-                    # Fetch variable collection secrets from OpenBao
-                    if openbao_data.get("variable_collection_ids") or openbao_data.get("workflow_variables"):
-                        secrets_err, openbao_secrets = fetch_variable_collection_secrets(openbao_data)
-                        if secrets_err:
-                            result["error"] = f"OpenBao secret fetch failed: {secrets_err}"
-                            result["status"] = "failed"
 
                 if result["status"] != "failed":
-                    # Inject fetched OpenBao secrets into executor
                     executor.openbao_secrets = openbao_secrets
 
                     # Execute workflow steps
@@ -1269,11 +1271,11 @@ class WorkflowRunner:
             if log_publisher is not None:
                 _valid_statuses = {"success", "failed", "timeout"}
                 _stream_status = result["status"] if result["status"] in _valid_statuses else "failed"
-                # Failures before any step ran (credentials, clone, YAML, tool setup)
-                # never produce step output — surface the error in the run log.
-                if _stream_status != "success" and result["error"] and not result["steps"]:
+                # Runner-level failures (credentials, clone, YAML, tool setup, secret
+                # fetch) never produce step output — surface the reason in the run log.
+                if _stream_status != "success" and result["error"]:
                     try:
-                        log_publisher.publish_line("Runner setup", "stderr", result["error"])
+                        log_publisher.publish_line("Runner", "stderr", result["error"])
                     except Exception:
                         pass
                 try:

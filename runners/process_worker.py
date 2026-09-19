@@ -15,8 +15,6 @@ from pathlib import Path
 
 import yaml
 
-from openbao_auth import ensure_openbao_token_in_env, fetch_variable_collection_secrets
-
 logger = logging.getLogger(__name__)
 
 STDERR_TAIL_CHARS = 2000
@@ -81,7 +79,9 @@ def _materialize_local_source(workspace_dir: str, source: dict):
 
 
 def _prepare_environment(params: dict, secrets: dict, job: dict) -> dict:
-    env = os.environ.copy()
+    from worker import child_env_base
+
+    env = child_env_base()
     env["BENTO_PROCESS_ID"] = str(job.get("process_id") or "")
     env["BENTO_PROCESS_RUN_ID"] = str(job.get("job_id") or "")
 
@@ -157,7 +157,7 @@ def run_process_job(runner, job: dict) -> bool:
             if vcs_connector:
                 try:
                     clone_token = runner.vcs_credentials_client.fetch_token(
-                        vcs_connector.get("id")
+                        vcs_connector.get("id"), run_id=str(job_id), kind="process"
                     )
                 except Exception as e:
                     result["error"] = f"Failed to fetch VCS credentials: {e}"
@@ -207,22 +207,14 @@ def run_process_job(runner, job: dict) -> bool:
             except (TypeError, ValueError):
                 timeout = DEFAULT_PROCESS_TIMEOUT
 
-        # OpenBao: pod-identity token exchange + per-job secret paths
-        openbao_secrets = {}
-        openbao_info = job.get("openbao") or {}
-        if openbao_info.get("variable_collection_ids") or openbao_info.get("variables"):
-            auth_err = ensure_openbao_token_in_env()
-            if auth_err:
-                result["error"] = f"OpenBao auth failed: {auth_err}"
-                return False
-            secrets_err, openbao_secrets = fetch_variable_collection_secrets({
-                "mount_point": openbao_info.get("mount_point", "bento"),
-                "variable_collection_ids": openbao_info.get("variable_collection_ids", []),
-                "workflow_variables": openbao_info.get("variables", []),
-            })
-            if secrets_err:
-                result["error"] = f"OpenBao secret fetch failed: {secrets_err}"
-                return False
+        # Resolved variables come from Bentra, scoped to this run.
+        try:
+            openbao_secrets = runner.secrets_client.fetch_run_secrets(
+                str(job_id), kind="process"
+            )
+        except RuntimeError as e:
+            result["error"] = f"Secret fetch failed: {e}"
+            return False
 
         params = job.get("params") or {}
         params_path = Path(workspace_dir) / "process_params.json"

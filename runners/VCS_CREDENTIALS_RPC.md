@@ -82,3 +82,51 @@ Two registries need an entry, both keyed by `vcs_type`:
 Without an entry in (1), the token endpoint returns a 502 for that connector
 type. Without an entry in (2), the clone proceeds unauthenticated (the token
 is silently not injected into the URL) rather than guessing an auth scheme.
+
+## Run-scoped access (0.4.0+)
+
+From 0.4.0 the runner passes `?run_id=<job_id>&kind=deployment|process` on the
+connector-token request. Bentra verifies the run is RUNNING, belongs to the
+runner's org and pool, and that the connector is the one attached to that run's
+workflow/process; otherwise it returns 404. Unscoped requests are still accepted
+by Bentra for one release (logged as legacy) and will then be rejected.
+
+# Run Variables (Secrets) Fetch
+
+Variable collections and workflow/process variables follow the same model as
+VCS credentials: the job payload carries **no values and no secret-store paths**
+(the `openbao` block is deprecated and descriptive only). The runner never
+contacts OpenBao.
+
+- HTTP client: `runners/secrets_client.py` (`SecretsClient.fetch_run_secrets`)
+- Called once per job, after dependency install and before the first step
+  (`worker.py::process_job`, `process_worker.py::run_process_job`).
+
+## Request
+
+`GET /api/v1/runner/runs/<job_id>/secrets/` (deployments) or
+`GET /api/v1/runner/processes/runs/<run_id>/secrets/` (processes),
+Bearer-authenticated with `BENTRA_RUNNER_TOKEN`.
+
+## Response
+
+```json
+{"ok": true, "run_id": "…", "variables": [
+  {"key": "DB_PASS", "value": "…", "is_secret": true, "treat_as_json": false}
+]}
+```
+
+Bentra resolves collections in their attached order (higher order wins), then
+workflow/process variables override on key collision. Any unreadable secret
+fails the whole request with `502 {"ok": false, "error": "…"}` — partial
+results are never returned. A run that is not RUNNING, or not held by the
+caller's pool, returns `404`.
+
+## Runner behaviour
+
+- Keys are upper-cased and injected into the step environment.
+- The runner's own credentials (`BENTRA_RUNNER_TOKEN`, any `OPENBAO_*`/`BAO_*`/
+  `VAULT_*`) are stripped from the environment handed to user steps
+  (`worker.py::child_env_base`).
+- A failed fetch fails the job with `Secret fetch failed: …`, published to the
+  run log as a `Runner` stderr line.
