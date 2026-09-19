@@ -26,8 +26,9 @@ The worker polls `GET /api/v1/runner/jobs/next/` — returns HTTP 200 (job paylo
 - **`runners/orchestrator.py`** - Docker orchestrator: polls API, spawns sibling worker containers via Docker SDK, maintains job queue and replica cap
 - **`runners/Dockerfile`** - Worker image: Python 3.11-slim + kubectl + tfenv + tofuenv. Pre-installs Terraform 1.5.5, OpenTofu 1.6.0/1.7.0/latest. Runs as non-root (uid 1000)
 - **`runners/Dockerfile.orchestrator`** - Orchestrator image: python:3.11-slim + requests + docker SDK only (~150MB)
-- **`runners/openbao_auth.py`** - OpenBao/Vault JWT authentication. Sets `OPENBAO_TOKEN`/`BAO_TOKEN`/`VAULT_TOKEN` in env before workflow steps run
-- **`runners/vcs_credentials_client.py`** - Fetches VCS clone tokens from Bentra API
+- **`runners/process_worker.py`** - Process jobs: clone or inline source, run one entrypoint, parse JSON output
+- **`runners/secrets_client.py`** - Fetches resolved variables for the current run from the Bentra API (`/runs/<id>/secrets/`). Runners never contact OpenBao; Bentra resolves collections + workflow/process variables server-side and scopes them to a RUNNING run held by this pool
+- **`runners/vcs_credentials_client.py`** - Fetches VCS clone tokens from Bentra API, scoped to the current run via `?run_id=`
 - **`runners/deploy.sh`** - Build and deploy to Kubernetes. Supports `--kind NAME` for local Kind clusters
 - **`runners/install.sh`** - Install runner as systemd service on a Linux VM
 

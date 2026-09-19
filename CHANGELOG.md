@@ -5,6 +5,36 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-09-19
+
+### Changed (breaking)
+- Runners no longer contact OpenBao. Variable collections and workflow/process
+  variables are resolved by the Bentra control plane and fetched per run via
+  `GET /api/v1/runner/runs/<job_id>/secrets/` (and
+  `/processes/runs/<run_id>/secrets/`), scoped to a RUNNING run held by the
+  runner's pool. **Requires a Bentra control plane that serves these endpoints.**
+- VCS connector token requests now carry `?run_id=&kind=` so Bentra can scope
+  the token to the run being executed.
+- Chart: `openbao.*` values are deprecated and ignored; `OPENBAO_*` env vars are
+  no longer rendered into the ConfigMap. Default `image.tag` is now `0.4.0`.
+
+### Security
+- Runner credentials (`BENTRA_RUNNER_TOKEN`) and any `OPENBAO_*`/`BAO_*`/`VAULT_*`
+  variables are stripped from the environment passed to user-authored workflow
+  steps and process entrypoints. Previously every step inherited the runner token.
+
+### Fixed
+- Collection secrets were flattened into an env var literally named `VALUE`;
+  non-secret collection variables never reached the runner; a collection with only
+  non-secret variables failed the job. All fixed by server-side resolution.
+- `process_worker.py` was missing from the Docker image and `install.sh`, so
+  process jobs failed to import.
+- Runner-level failure reasons (secret fetch, tool setup, etc.) are now always
+  published to the run log, not only when no step had run yet.
+
+### Removed
+- `runners/openbao_auth.py` and the `hvac` dependency.
+
 ## [0.3.2] - 2026-09-16
 
 ### Fixed
