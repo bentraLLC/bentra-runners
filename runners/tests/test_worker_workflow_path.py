@@ -116,9 +116,15 @@ class WorkflowFilePathResolutionTests(unittest.TestCase):
         self.assertIn("nope/wf.yml", posted["error"])
 
 
+def _mock_publisher():
+    publisher = MagicMock()
+    publisher.publish_plan.return_value = (True, "")
+    return publisher
+
+
 class SetupFailureLogPublishingTests(unittest.TestCase):
     def test_pre_step_failure_is_published_to_run_log(self):
-        publisher = MagicMock()
+        publisher = _mock_publisher()
         publisher_cls = MagicMock(return_value=publisher)
 
         job = _build_job(repo_extra={"workflow_file_path": "nope/wf.yml"})
@@ -131,7 +137,7 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
         publisher.close.assert_called_once_with(status="failed")
 
     def test_secret_fetch_failure_fails_job_and_is_published(self):
-        publisher = MagicMock()
+        publisher = _mock_publisher()
         publisher_cls = MagicMock(return_value=publisher)
 
         runner = WorkflowRunner()
@@ -141,10 +147,6 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
             return_value={"steps": [{"name": "Init", "run": "echo hi"}]}
         )
         executor = _mock_executor()
-        # A dependency step ran before the secret fetch, so result["steps"] is non-empty.
-        executor.install_dependencies.return_value = [
-            {"name": "Install deps", "status": "success", "stdout": "", "stderr": ""}
-        ]
         with (
             patch("worker.LOG_STREAMING_ENABLED", True),
             patch("worker.LogPublisher", publisher_cls),
@@ -159,6 +161,8 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
         posted = runner.post_completion.call_args.args[1]
         self.assertEqual(posted["status"], "failed")
         self.assertIn("Secret fetch failed", posted["error"])
+        # Secrets are part of "Set up job": nothing after setup may run.
+        executor.install_dependencies.assert_not_called()
         executor.execute_step.assert_not_called()
 
         published = [c.args for c in publisher.publish_line.call_args_list]
@@ -169,7 +173,7 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
         )
 
     def test_step_failure_reason_is_also_published(self):
-        publisher = MagicMock()
+        publisher = _mock_publisher()
         publisher_cls = MagicMock(return_value=publisher)
 
         runner = WorkflowRunner()
@@ -231,7 +235,7 @@ class StepEnvironmentScrubTests(unittest.TestCase):
         self.assertEqual(env["DB_PASS"], "s3cret")
 
     def test_successful_run_does_not_publish_setup_error(self):
-        publisher = MagicMock()
+        publisher = _mock_publisher()
         publisher_cls = MagicMock(return_value=publisher)
 
         job = _build_job()

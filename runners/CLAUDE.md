@@ -22,7 +22,10 @@ The worker polls `GET /api/v1/runner/jobs/next/` — returns HTTP 200 (job paylo
 
 ## Key Components
 
-- **`runners/worker.py`** - Main runner: `WorkflowRunner` (API polling, repo cloning, job dispatch), `WorkflowExecutor` (step execution, tool version management), `ActiveHeartbeat` (keep-alive during long jobs), `LogPublisher` (real-time log streaming)
+- **`runners/worker.py`** - Main runner: `WorkflowRunner` (API polling, workspace setup, job dispatch), `WorkflowExecutor` (step execution under a strict shell, tool version management), `ActiveHeartbeat` (keep-alive during long jobs)
+- **`runners/log_publisher.py`** - `LogPublisher`: one ordered queue for log lines (batched) and step events (`step_start`/`step_end`/`step_check`); `publish_plan()` sends `steps_planned` synchronously and returns Bentra's proceed/veto ack
+- **`runners/step_plan.py`** - Builds the step plan reported to Bentra: index 0 "Set up job", then dependency installs, then `workflow.yml` steps
+- **`runners/checks.py`** - Parses `::bentra-check …::message` output lines into `Check` events
 - **`runners/orchestrator.py`** - Docker orchestrator: polls API, spawns sibling worker containers via Docker SDK, maintains job queue and replica cap
 - **`runners/Dockerfile`** - Worker image: Python 3.11-slim + kubectl + tfenv + tofuenv. Pre-installs Terraform 1.5.5, OpenTofu 1.6.0/1.7.0/latest. Runs as non-root (uid 1000)
 - **`runners/Dockerfile.orchestrator`** - Orchestrator image: python:3.11-slim + requests + docker SDK only (~150MB)
@@ -84,6 +87,28 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
+
+## Step Lifecycle Protocol
+
+All messages go to `POST /api/v1/runner/runs/<job_id>/logs/` with a `type` field.
+
+| Order | `type` | Notes |
+|---|---|---|
+| 1 | `stream_start` | opens the log stream |
+| 2 | `step_start` index 0 "Set up job" | before credentials/clone/source/YAML/tools/secrets |
+| 3 | `steps_planned` `{steps:[{index,name,kind,command,continue_on_error}]}` | **sync**; response `{proceed: true}` or 4xx `{proceed: false, reason}` aborts the run |
+| 4 | `step_end` index 0 | success, or failed with the error published as a "Set up job" stderr line |
+| 5… | `step_start` → `log_batch` (lines carry `step_index`) → `step_check`* → `step_end` | per dependency/workflow step |
+| last | `stream_end` then `POST …/complete/` | completion payload `steps[]` now includes `index`, `checks`, `continue_on_error` |
+
+Steps run as `bash --noprofile --norc -eo pipefail -c <run>` (`STEP_SHELL`). A step
+fails on non-zero exit, on timeout, or when it printed a `status=failed` check.
+Fail-fast stops the run unless the step has `continue_on_error: true` (the run is
+still reported failed). A `workflow.yml` step without `run:` is reported `skipped`.
+
+Check line: `::bentra-check status=passed,name=Health,url=https://x::message` —
+comma-separated `key=value`, `status` required, `name` optional (default "Check"),
+other keys become `details`; escape `,` as `%2C` and `::` as `%3A%3A`.
 
 ## Worker Modes
 
