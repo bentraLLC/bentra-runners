@@ -74,7 +74,9 @@ class LogPublisher:
             return
         self._queue.put({"kind": "event", "payload": payload})
 
-    def publish_plan(self, steps: list[dict], outputs: dict | None = None) -> tuple[bool, str]:
+    def publish_plan(
+        self, steps: list[dict], outputs: dict | None = None, inputs: dict | None = None
+    ) -> tuple[bool, str]:
         """Synchronously send ``steps_planned`` and return Bentra's ack.
 
         Returns ``(True, "")`` when Bentra says proceed, else ``(False, reason)``.
@@ -85,7 +87,12 @@ class LogPublisher:
         try:
             resp = requests.post(
                 self._url,
-                json={"type": "steps_planned", "steps": steps, **({"outputs": outputs} if outputs else {})},
+                json={
+                    "type": "steps_planned",
+                    "steps": steps,
+                    **({"outputs": outputs} if outputs else {}),
+                    **({"inputs": inputs} if inputs else {}),
+                },
                 headers=self._headers,
                 timeout=REQUEST_TIMEOUT,
             )

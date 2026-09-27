@@ -26,6 +26,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A missing file, invalid JSON, a non-array, more than 1 MB across the run, or a rejected upload
     fails the step and the run. Undeclared files are ignored.
   - Nothing is uploaded when a step fails.
+- **Dataset inputs.** A job can read other jobs' datasets:
+  ```yaml
+  inputs:
+    datasets:
+      - job: sync-teams
+        dataset: teams
+  ```
+  - The inputs are sent with `steps_planned`, and Bentra vetoes the plan unless each one is a
+    published dataset this workflow has a read grant on.
+  - During "Set up job", after secrets, the runner downloads each from
+    `GET /api/v1/runner/runs/<job_id>/inputs/<job>/<dataset>/` and writes the rows to
+    `$BENTRA_INPUTS/<job>/<dataset>.json`. Like `BENTRA_DATASETS`, the variable is set after
+    secrets.
+  - A refused or failed download fails setup, so no step runs.
 
 ### Compatibility
 - Needs a Bentra control plane with job datasets (the `datasets` app). Workflows that declare no

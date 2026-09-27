@@ -200,5 +200,70 @@ class DockerImageTests(unittest.TestCase):
         self.assertEqual(sorted(f"{m}.py" for m in local - {Path(f).stem for f in copied}), [])
 
 
+
+class InputTests(unittest.TestCase):
+    def test_declared_inputs(self):
+        self.assertEqual(datasets.declared_inputs({}), ([], ""))
+        ok = {"inputs": {"datasets": [{"job": "hr", "dataset": "teams"}]}}
+        self.assertEqual(datasets.declared_inputs(ok)[0], [{"job": "hr", "dataset": "teams"}])
+        for bad in ({"inputs": {"datasets": []}}, {"inputs": {"datasets": [{"job": "hr"}]}},
+                    {"inputs": {"datasets": [{"job": "../x", "dataset": "t"}]}}):
+            with self.subTest(bad=bad):
+                self.assertTrue(datasets.declared_inputs(bad)[1])
+
+    def test_download_writes_rows_per_job(self):
+        target = tempfile.mkdtemp()
+        session = MagicMock()
+        session.get.return_value = _resp(200, {"version": 3, "rows": [{"slug": "infra"}]})
+        ok, error = datasets.download_inputs(session, "http://bentra", "job-1", target,
+                                             [{"job": "hr", "dataset": "teams"}],
+                                             sleep=MagicMock())
+        self.assertEqual((ok, error), (True, ""))
+        self.assertEqual(session.get.call_args.args[0],
+                         "http://bentra/api/v1/runner/runs/job-1/inputs/hr/teams/")
+        with open(os.path.join(target, "hr", "teams.json")) as fh:
+            self.assertEqual(json.load(fh), [{"slug": "infra"}])
+
+    def test_refused_input_fails(self):
+        session = MagicMock()
+        session.get.return_value = _resp(403, {"error": "no read grant"})
+        ok, error = datasets.download_inputs(session, "http://b", "j", tempfile.mkdtemp(),
+                                             [{"job": "hr", "dataset": "teams"}],
+                                             sleep=MagicMock())
+        self.assertFalse(ok)
+        self.assertIn("no read grant", error)
+
+    def test_bentra_inputs_env_set_after_secrets(self):
+        executor = WorkflowExecutor(
+            tempfile.gettempdir(), {}, openbao_secrets={"BENTRA_INPUTS": "/tmp/evil"}
+        )
+        executor.inputs_dir = "/tmp/inputs_abc"
+        self.assertEqual(executor._prepare_environment()["BENTRA_INPUTS"], "/tmp/inputs_abc")
+
+
+class ProcessJobInputTests(ProcessJobHarness):
+    def setUp(self):
+        super().setUp()
+        self.workflow = {
+            "inputs": {"datasets": [{"job": "hr", "dataset": "teams"}]},
+            "steps": [{"name": "Use", "run": "cat $BENTRA_INPUTS/hr/teams.json"}],
+        }
+
+    def test_inputs_sent_with_plan_and_loaded_before_steps(self):
+        with patch("worker.job_datasets.download_inputs", return_value=(True, "")) as download:
+            result = self.run_job()
+        self.assertEqual(self.publisher.publish_plan.call_args.kwargs["inputs"],
+                         {"datasets": [{"job": "hr", "dataset": "teams"}]})
+        download.assert_called_once()
+        self.assertEqual(result["status"], "success")
+
+    def test_failed_input_fails_setup(self):
+        with patch("worker.job_datasets.download_inputs", return_value=(False, "no grant")):
+            result = self.run_job()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Loading dataset inputs failed", result["error"])
+        self.executor.execute_step.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

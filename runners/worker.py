@@ -473,6 +473,7 @@ class WorkflowExecutor:
         self.openbao_secrets = openbao_secrets or {}
         self.log_publisher = log_publisher
         self.datasets_dir = None  # set by process_job when the workflow declares datasets
+        self.inputs_dir = None  # set by process_job when the workflow reads other jobs' datasets
 
         # Initialize structured logger with execution context
         self.logger = StructuredLogger(
@@ -507,9 +508,11 @@ class WorkflowExecutor:
         for key, value in self.openbao_secrets.items():
             env[key] = str(value)  # already uppercased
 
-        # Set after secrets so a secret named BENTRA_DATASETS can't redirect uploads.
+        # Set after secrets so a secret can't redirect uploads or inputs.
         if self.datasets_dir:
             env['BENTRA_DATASETS'] = self.datasets_dir
+        if self.inputs_dir:
+            env['BENTRA_INPUTS'] = self.inputs_dir
 
         return env
 
@@ -1029,6 +1032,8 @@ class WorkflowRunner:
         Bentra, execute the steps, and post the completion result."""
         workspace_dir = None
         datasets_dir = None
+        inputs_dir = None
+        self._declared_inputs = []
         log_publisher = None
         heartbeat = None
         # Use .get() for all job fields to avoid KeyError on malformed API responses
@@ -1101,6 +1106,9 @@ class WorkflowRunner:
             if declarations:
                 datasets_dir = tempfile.mkdtemp(prefix="datasets_")
                 executor.datasets_dir = datasets_dir
+            if self._declared_inputs:
+                inputs_dir = tempfile.mkdtemp(prefix="inputs_")
+                executor.inputs_dir = inputs_dir
 
             if not self._finish_setup(executor, job_id, log_publisher, result):
                 return
@@ -1149,8 +1157,9 @@ class WorkflowRunner:
             if log_publisher is not None:
                 self._close_log_stream(log_publisher, result)
 
-            if datasets_dir and os.path.exists(datasets_dir):
-                shutil.rmtree(datasets_dir, ignore_errors=True)
+            for scratch in (datasets_dir, inputs_dir):
+                if scratch and os.path.exists(scratch):
+                    shutil.rmtree(scratch, ignore_errors=True)
 
             # Cleanup workspace
             if workspace_dir and os.path.exists(workspace_dir):
@@ -1242,16 +1251,21 @@ class WorkflowRunner:
             return None
 
         declarations, error = job_datasets.declared_datasets(workflow)
-        if error:
-            _fail(result, f"Invalid workflow YAML format: {error}")
+        inputs, inputs_error = job_datasets.declared_inputs(workflow)
+        if error or inputs_error:
+            _fail(result, f"Invalid workflow YAML format: {error or inputs_error}")
             return None
         plan = build_step_plan(workflow, workspace_dir, publish_datasets=bool(declarations))
         if log_publisher is not None:
-            outputs = {"datasets": declarations} if declarations else None
-            ok, reason = log_publisher.publish_plan(plan, outputs=outputs)
+            ok, reason = log_publisher.publish_plan(
+                plan,
+                outputs={"datasets": declarations} if declarations else None,
+                inputs={"datasets": inputs} if inputs else None,
+            )
             if not ok:
                 _fail(result, f"Control plane rejected step plan: {reason}")
                 return None
+        self._declared_inputs = inputs
         return workflow, plan, declarations
 
     def _publish_datasets(self, job_id, datasets_dir, declarations, plan, log_publisher, result):
@@ -1301,6 +1315,15 @@ class WorkflowRunner:
         except RuntimeError as e:
             _fail(result, f"Secret fetch failed: {e}")
             return False
+
+        if self._declared_inputs:
+            ok, error = job_datasets.download_inputs(
+                self._session, BENTRA_API_URL, job_id, executor.inputs_dir, self._declared_inputs,
+                log=lambda message: logger.info(message),
+            )
+            if not ok:
+                _fail(result, f"Loading dataset inputs failed: {error}")
+                return False
 
         result["status"] = "running"
         _publish_event(log_publisher, _step_end_event(0, "success", tool_versions=tool_setup_result))

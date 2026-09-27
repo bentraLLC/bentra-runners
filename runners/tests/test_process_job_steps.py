@@ -55,7 +55,7 @@ class SetupStepAndPlanTests(ProcessJobHarness):
         self.publisher.publish_event.side_effect = (
             lambda p: order.append(f"{p['type']}:{p['index']}")
         )
-        self.publisher.publish_plan.side_effect = lambda plan, outputs=None: order.append("plan") or (True, "")
+        self.publisher.publish_plan.side_effect = lambda plan, **_kw: order.append("plan") or (True, "")
         self.executor.install_dependencies.side_effect = lambda **k: order.append("deps") or []
 
         self.run_job()

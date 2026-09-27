@@ -1,5 +1,6 @@
-"""Job datasets (runner 0.7.0+): read declarations from workflow.yml and upload the files
-steps write to $BENTRA_DATASETS/<name>.json after the workflow steps succeed.
+"""Job datasets (runner 0.7.0+): read declarations from workflow.yml, upload the files steps
+write to $BENTRA_DATASETS/<name>.json after the workflow steps succeed, and download other
+jobs' datasets (inputs) to $BENTRA_INPUTS/<job>/<dataset>.json before the first step.
 
 Bentra does the authoritative validation (it vetoes a bad plan); the runner only checks
 enough to fail fast and never uploads more than the per-run size limit.
@@ -98,4 +99,74 @@ def publish_datasets(
         if not ok:
             return False, f"{name}: {error}"
         log(f"Published {name}: {len(rows)} rows")
+    return True, ""
+
+
+def declared_inputs(workflow: dict) -> tuple[list, str]:
+    """(inputs, error) from workflow.yml `inputs.datasets`; ([], "") when absent."""
+    inputs = workflow.get("inputs")
+    if inputs is None:
+        return [], ""
+    if not isinstance(inputs, dict):
+        return [], "'inputs' must be a mapping"
+    datasets = inputs.get("datasets")
+    if datasets is None:
+        return [], ""
+    if not isinstance(datasets, list) or not datasets:
+        return [], "'inputs.datasets' must be a non-empty list of {job, dataset}"
+    for item in datasets:
+        if not isinstance(item, dict) or not item.get("job") or not item.get("dataset"):
+            return [], "each inputs.datasets entry needs 'job' and 'dataset'"
+        for key in ("job", "dataset"):
+            if "/" in str(item[key]) or str(item[key]).startswith("."):
+                return [], f"invalid inputs.datasets {key} '{item[key]}'"
+    return datasets, ""
+
+
+def _get(session: requests.Session, url: str, sleep) -> tuple[dict | None, str]:
+    last = ""
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        try:
+            resp = session.get(url, timeout=UPLOAD_TIMEOUT)
+        except requests.RequestException as exc:
+            last = f"download failed: {exc}"
+        else:
+            if resp.status_code < 300:
+                try:
+                    return resp.json(), ""
+                except ValueError:
+                    return None, "Bentra returned an invalid response"
+            try:
+                detail = resp.json().get("error") or resp.text
+            except ValueError:
+                detail = resp.text
+            last = f"Bentra refused the input (HTTP {resp.status_code}): {detail}"
+            if resp.status_code < 500:
+                return None, last
+        if attempt < UPLOAD_ATTEMPTS:
+            sleep(2 ** attempt)
+    return None, last
+
+
+def download_inputs(
+    session: requests.Session,
+    api_url: str,
+    job_id: str,
+    inputs_dir: str,
+    inputs,
+    log=lambda message: None,
+    sleep=time.sleep,
+) -> tuple[bool, str]:
+    """Fetch each declared input and write <inputs_dir>/<job>/<dataset>.json (rows only)."""
+    base = f"{api_url.rstrip('/')}/api/v1/runner/runs/{job_id}/inputs"
+    for item in inputs:
+        job, name = str(item["job"]), str(item["dataset"])
+        body, error = _get(session, f"{base}/{job}/{name}/", sleep)
+        if body is None:
+            return False, f"{job}/{name}: {error}"
+        target_dir = os.path.join(inputs_dir, job)
+        os.makedirs(target_dir, exist_ok=True)
+        with open(os.path.join(target_dir, f"{name}.json"), "w", encoding="utf-8") as fh:
+            json.dump(body.get("rows", []), fh)
+        log(f"Loaded input {job}/{name}: v{body.get('version')}, {len(body.get('rows', []))} rows")
     return True, ""
