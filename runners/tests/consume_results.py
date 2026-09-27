@@ -41,7 +41,7 @@ def consume_results(host="localhost", port=5672, username="guest", password="gue
         print("=" * 60)
         print(f"Execution ID:  {result.get('execution_id')}")
         print(f"Request ID:    {result.get('request_id')}")
-        print(f"Deployment ID: {result.get('deployment_id')}")
+        print(f"Run ID: {result.get('run_id')}")
         print(f"Workflow ID:   {result.get('workflow_id')}")
         print(f"Status:        {result.get('status')}")
         print(f"Started:       {result.get('started_at')}")

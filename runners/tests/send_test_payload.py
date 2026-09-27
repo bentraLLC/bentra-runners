@@ -17,14 +17,14 @@ def send_test_payload(host="localhost", port=5672, username="guest", password="g
     # Generate unique IDs for this test
     execution_id = str(uuid.uuid4())
     request_id = str(uuid.uuid4())
-    deployment_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
     workflow_id = str(uuid.uuid4())
 
     payload = {
         # Core identifiers
         "execution_id": execution_id,
         "request_id": request_id,
-        "deployment_id": deployment_id,
+        "run_id": run_id,
         "workflow_id": workflow_id,
         "workflow_slug": "test-workflow",
 
@@ -114,7 +114,7 @@ def send_test_payload(host="localhost", port=5672, username="guest", password="g
     print(f"  Queue: {queue}")
     print(f"  Execution ID: {execution_id}")
     print(f"  Request ID: {request_id}")
-    print(f"  Deployment ID: {deployment_id}")
+    print(f"  Run ID: {run_id}")
     print(f"")
     print(f"Monitor results with:")
     print(f"  python test/consume_results.py --host {host}")

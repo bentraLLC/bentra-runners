@@ -157,7 +157,7 @@ def run_process_job(runner, job: dict) -> bool:
             if vcs_connector:
                 try:
                     clone_token = runner.vcs_credentials_client.fetch_token(
-                        vcs_connector.get("id"), run_id=str(job_id), kind="process"
+                        vcs_connector.get("id"), job_id=str(job_id), kind="process"
                     )
                 except Exception as e:
                     result["error"] = f"Failed to fetch VCS credentials: {e}"

@@ -24,7 +24,7 @@ class SecretsClientTests(unittest.TestCase):
         session = MagicMock()
         return SecretsClient(api_url="https://api.example.com/", session=session), session
 
-    def test_deployment_url_and_uppercased_env_mapping(self):
+    def test_run_url_and_uppercased_env_mapping(self):
         client, session = self._make_client()
         session.get.return_value = _response(200, {
             "ok": True,

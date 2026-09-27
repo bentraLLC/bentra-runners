@@ -10,7 +10,7 @@ class SecretsClient:
     """
 
     _PATHS = {
-        "deployment": "/api/v1/runner/runs/{run_id}/secrets/",
+        "run": "/api/v1/runner/runs/{run_id}/secrets/",
         "process": "/api/v1/runner/processes/runs/{run_id}/secrets/",
     }
 
@@ -18,7 +18,7 @@ class SecretsClient:
         self._api_url = api_url.rstrip("/")
         self._session = session
 
-    def fetch_run_secrets(self, run_id: str, kind: str = "deployment") -> dict[str, str]:
+    def fetch_run_secrets(self, run_id: str, kind: str = "run") -> dict[str, str]:
         """Return `{ENV_KEY: value}` for the run. Keys are uppercased for env injection.
 
         Raises RuntimeError on any failure (network, 404, 502, malformed body).

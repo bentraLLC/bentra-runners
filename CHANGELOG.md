@@ -5,6 +5,22 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-09-27
+
+### Changed (breaking — deploy together with the matching Bentra control plane)
+- Bentra renamed Deployments to **Runs** (one submission/trigger) and their executions to
+  **Attempts**. The wire protocol follows, with no compatibility window:
+  - job payload and completion body: `deployment_id` → `run_id` (the Run); `job_id` still
+    identifies the Attempt being executed;
+  - job kind: `"deployment"` → `"run"` (`"process"` unchanged);
+  - `GET /api/v1/runner/connectors/{id}/token/`: query params are now `job_id` (was
+    `run_id`, which always carried the held job id) and `kind=run|process`;
+  - structured logs carry `run_id` instead of `deployment_id`; the health report's `job_id`
+    is now the job id for workflow jobs too.
+- A 0.5.x runner against a renamed control plane (or the reverse) will run jobs but report
+  completion without the run id and request connector tokens with the old parameter name,
+  so upgrade both sides in the same window, with no run queued or running.
+
 ## [0.5.0] - 2026-09-19
 
 ### Added

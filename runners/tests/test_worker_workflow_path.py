@@ -14,7 +14,7 @@ def _build_job(repo_extra=None, top_level_extra=None):
     job = {
         "job_id": "job-1",
         "organization_id": "org-1",
-        "deployment_id": "deploy-1",
+        "run_id": "run-1",
         "execution_id": "exec-1",
         "workflow_id": "wf-1",
         "workflow_slug": "my-workflow",

@@ -133,12 +133,12 @@ class ActiveHeartbeat:
 class StructuredLogger:
     """JSON structured logger for audit and observability"""
 
-    def __init__(self, name, execution_id=None, workflow_id=None, request_id=None, deployment_id=None):
+    def __init__(self, name, execution_id=None, workflow_id=None, request_id=None, run_id=None):
         self.logger = logging.getLogger(name)
         self.execution_id = execution_id
         self.workflow_id = workflow_id
         self.request_id = request_id
-        self.deployment_id = deployment_id
+        self.run_id = run_id
         self.correlation_id = str(uuid.uuid4())
 
     def _format_log(self, level, message, extra=None):
@@ -158,8 +158,8 @@ class StructuredLogger:
             log_entry["workflow_id"] = str(self.workflow_id)
         if self.request_id:
             log_entry["request_id"] = str(self.request_id)
-        if self.deployment_id:
-            log_entry["deployment_id"] = str(self.deployment_id)
+        if self.run_id:
+            log_entry["run_id"] = str(self.run_id)
 
         # Add extra fields
         if extra:
@@ -999,7 +999,7 @@ class WorkflowRunner:
     def post_completion(self, job_id: str, result: dict) -> None:
         """Post job completion result to Bentra API."""
         payload = {
-            "deployment_id": result["deployment_id"],
+            "run_id": result["run_id"],
             "status": result["status"],
             "steps": result["steps"],
             "error": result.get("error", ""),
@@ -1028,7 +1028,7 @@ class WorkflowRunner:
         result = {
             "execution_id": job.get("execution_id"),
             "request_id": None,
-            "deployment_id": job.get("deployment_id"),
+            "run_id": job.get("run_id"),
             "workflow_id": job.get("workflow_id"),
             "workflow_slug": job.get("workflow_slug"),
             "status": "failed",
@@ -1055,7 +1055,7 @@ class WorkflowRunner:
                 execution_id=result["execution_id"],
                 workflow_id=result["workflow_id"],
                 request_id=result["request_id"],
-                deployment_id=result["deployment_id"]
+                run_id=result["run_id"]
             )
 
             if LOG_STREAMING_ENABLED:
@@ -1175,7 +1175,7 @@ class WorkflowRunner:
             )
             try:
                 clone_token = self.vcs_credentials_client.fetch_token(
-                    connector_id, run_id=str(job["job_id"])
+                    connector_id, job_id=str(job["job_id"])
                 )
                 execution_logger.audit(
                     "vcs_credentials_fetch_success", connector_id=connector_id, auth_type=auth_type
@@ -1391,7 +1391,7 @@ class WorkflowRunner:
             from process_worker import run_process_job
             self.last_job_success = run_process_job(self, job)
         else:
-            _report_health("active", mode="ephemeral", job_id=job.get("deployment_id"))
+            _report_health("active", mode="ephemeral", job_id=job.get("job_id"))
             self.process_job(job)
         return EXIT_SUCCESS if self.last_job_success else EXIT_JOB_FAILURE
 
@@ -1523,7 +1523,7 @@ def main():
             sys.exit(EXIT_INFRASTRUCTURE)
         _print_banner(__version__, "prefetched")
         logger.info(f"Processing prefetched job: {_job.get('job_id', 'unknown')}")
-        _report_health("active", mode="prefetched", job_id=_job.get("deployment_id"))
+        _report_health("active", mode="prefetched", job_id=_job.get("job_id"))
         runner = WorkflowRunner()
         runner.process_job(_job)
         _exit = EXIT_SUCCESS if runner.last_job_success else EXIT_JOB_FAILURE

@@ -291,7 +291,7 @@ class Orchestrator:
                 f"Spawned {container_name} for job {job_id} "
                 f"(active: {len(self._active)}/{MAX_REPLICAS})"
             )
-            self._report_health("active", job_id=job.get("deployment_id"))
+            self._report_health("active", job_id=job.get("job_id"))
         except docker.errors.ImageNotFound:
             logger.error(
                 f"Worker image '{BENTRA_RUNNER_IMAGE}' not found. "

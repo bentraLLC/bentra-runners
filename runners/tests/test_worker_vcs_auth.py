@@ -27,7 +27,7 @@ class WorkerVCSAuthTests(unittest.TestCase):
         return {
             "job_id": "job-1",
             "organization_id": "org-1",
-            "deployment_id": "deploy-1",
+            "run_id": "run-1",
             "execution_id": "exec-1",
             "workflow_id": "wf-1",
             "workflow_slug": "my-workflow",
@@ -360,9 +360,9 @@ class WorkerVCSAuthTests(unittest.TestCase):
             runner.process_job(job)
 
         posted_result = runner.post_completion.call_args.args[1]
-        for field in ("deployment_id", "status", "steps", "error", "started_at", "completed_at"):
+        for field in ("run_id", "status", "steps", "error", "started_at", "completed_at"):
             self.assertIn(field, posted_result, msg=f"Missing required field: {field}")
-        self.assertEqual(posted_result["deployment_id"], "deploy-1")
+        self.assertEqual(posted_result["run_id"], "run-1")
         self.assertEqual(posted_result["status"], "success")
 
 
