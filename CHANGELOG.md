@@ -5,6 +5,33 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-09-27
+
+### Added
+- **Job datasets.** A job can publish tables for Bentra forms and other jobs to read.
+  Declare them in `workflow.yml`:
+  ```yaml
+  outputs:
+    datasets:
+      teams:
+        columns: [slug, display_name, region]
+        max_rows: 500
+  ```
+  - The declarations travel with `steps_planned` (`outputs`), and Bentra vetoes an invalid one.
+  - Steps write `$BENTRA_DATASETS/<name>.json` (a JSON array of objects). The variable is set
+    after secrets, so a secret can't redirect it.
+  - After every workflow step succeeds, a **"Publish datasets"** step (`kind: outputs`) uploads
+    each declared file to `POST /api/v1/runner/runs/<job_id>/datasets/<name>/`. Uploads retry
+    network errors and 5xx up to 3 times; 4xx is final.
+  - A missing file, invalid JSON, a non-array, more than 1 MB across the run, or a rejected upload
+    fails the step and the run. Undeclared files are ignored.
+  - Nothing is uploaded when a step fails.
+
+### Compatibility
+- Needs a Bentra control plane with job datasets (the `datasets` app). Workflows that declare no
+  `outputs` behave exactly as on 0.6.0, so this release is safe to roll out before any workflow
+  uses datasets.
+
 ## [0.6.0] - 2026-09-27
 
 ### Changed (breaking — deploy together with the matching Bentra control plane)

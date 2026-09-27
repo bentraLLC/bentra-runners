@@ -22,7 +22,8 @@ import requests
 from checks import parse_check_line
 from log_publisher import LogPublisher  # noqa: F401  (re-exported; tests patch worker.LogPublisher)
 from secrets_client import SecretsClient
-from step_plan import KIND_DEPENDENCY, KIND_WORKFLOW, SETUP_STEP_NAME, build_step_plan, first_workflow_index
+import datasets as job_datasets
+from step_plan import KIND_DEPENDENCY, KIND_OUTPUTS, KIND_WORKFLOW, SETUP_STEP_NAME, build_step_plan, first_workflow_index
 from vcs_credentials_client import VCSCredentialsClient
 
 # Exit codes for ephemeral mode
@@ -471,6 +472,7 @@ class WorkflowExecutor:
         self.workflow_id = workflow_id
         self.openbao_secrets = openbao_secrets or {}
         self.log_publisher = log_publisher
+        self.datasets_dir = None  # set by process_job when the workflow declares datasets
 
         # Initialize structured logger with execution context
         self.logger = StructuredLogger(
@@ -504,6 +506,10 @@ class WorkflowExecutor:
         # OpenBao secrets override form_data (higher priority)
         for key, value in self.openbao_secrets.items():
             env[key] = str(value)  # already uppercased
+
+        # Set after secrets so a secret named BENTRA_DATASETS can't redirect uploads.
+        if self.datasets_dir:
+            env['BENTRA_DATASETS'] = self.datasets_dir
 
         return env
 
@@ -1022,6 +1028,7 @@ class WorkflowRunner:
         """Process a workflow job: set up the workspace, report the step plan to
         Bentra, execute the steps, and post the completion result."""
         workspace_dir = None
+        datasets_dir = None
         log_publisher = None
         heartbeat = None
         # Use .get() for all job fields to avoid KeyError on malformed API responses
@@ -1079,7 +1086,7 @@ class WorkflowRunner:
             loaded = self._load_and_plan(workspace_dir, workflow_file_path, log_publisher, result)
             if loaded is None:
                 return
-            workflow, plan = loaded
+            workflow, plan, declarations = loaded
 
             executor = WorkflowExecutor(
                 workspace_dir,
@@ -1090,6 +1097,10 @@ class WorkflowRunner:
                 workflow_id=result["workflow_id"],
                 log_publisher=log_publisher,
             )
+
+            if declarations:
+                datasets_dir = tempfile.mkdtemp(prefix="datasets_")
+                executor.datasets_dir = datasets_dir
 
             if not self._finish_setup(executor, job_id, log_publisher, result):
                 return
@@ -1103,6 +1114,8 @@ class WorkflowRunner:
                 result["failed_step_index"] = _last_index(dependency_steps)
             else:
                 self._run_workflow_steps(executor, workflow["steps"], first_index, log_publisher, result)
+                if declarations and result["status"] == "success":
+                    self._publish_datasets(job_id, datasets_dir, declarations, plan, log_publisher, result)
 
             result["completed_at"] = datetime.now().isoformat()
             logger.info(f"Workflow execution completed with status: {result['status']}")
@@ -1135,6 +1148,9 @@ class WorkflowRunner:
 
             if log_publisher is not None:
                 self._close_log_stream(log_publisher, result)
+
+            if datasets_dir and os.path.exists(datasets_dir):
+                shutil.rmtree(datasets_dir, ignore_errors=True)
 
             # Cleanup workspace
             if workspace_dir and os.path.exists(workspace_dir):
@@ -1225,13 +1241,49 @@ class WorkflowRunner:
             _fail(result, "Invalid workflow YAML format: 'steps' must be a list")
             return None
 
-        plan = build_step_plan(workflow, workspace_dir)
+        declarations, error = job_datasets.declared_datasets(workflow)
+        if error:
+            _fail(result, f"Invalid workflow YAML format: {error}")
+            return None
+        plan = build_step_plan(workflow, workspace_dir, publish_datasets=bool(declarations))
         if log_publisher is not None:
-            ok, reason = log_publisher.publish_plan(plan)
+            outputs = {"datasets": declarations} if declarations else None
+            ok, reason = log_publisher.publish_plan(plan, outputs=outputs)
             if not ok:
                 _fail(result, f"Control plane rejected step plan: {reason}")
                 return None
-        return workflow, plan
+        return workflow, plan, declarations
+
+    def _publish_datasets(self, job_id, datasets_dir, declarations, plan, log_publisher, result):
+        """The "Publish datasets" step: upload each declared $BENTRA_DATASETS/<name>.json.
+        Runs only after every workflow step succeeded; any failure fails the run."""
+        index = next(step["index"] for step in plan if step["kind"] == KIND_OUTPUTS)
+        name = job_datasets.PUBLISH_STEP_NAME
+        _publish_event(log_publisher, _step_start_event(index, name, KIND_OUTPUTS))
+        started = datetime.now().isoformat()
+        messages = []
+
+        def log(message):
+            messages.append(message)
+            if log_publisher is not None:
+                log_publisher.publish_line(name, "stdout", message, step_index=index)
+
+        ok, error = job_datasets.publish_datasets(
+            self._session, BENTRA_API_URL, job_id, datasets_dir, list(declarations), log=log
+        )
+        result["steps"].append({
+            "name": name,
+            "status": "success" if ok else "failed",
+            "stdout": "\n".join(messages),
+            "stderr": error,
+            "started_at": started,
+            "completed_at": datetime.now().isoformat(),
+        })
+        _publish_event(log_publisher, _step_end_event(index, "success" if ok else "failed"))
+        if not ok:
+            result["status"] = "failed"
+            result["error"] = f"Publishing datasets failed: {error}"
+            result["failed_step_index"] = index
 
     def _finish_setup(self, executor, job_id, log_publisher, result):
         """Tool versions + run secrets close out the "Set up job" step."""

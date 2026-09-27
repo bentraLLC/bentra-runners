@@ -10,6 +10,8 @@ SETUP_STEP_NAME = "Set up job"
 KIND_SETUP = "setup"
 KIND_DEPENDENCY = "dependency"
 KIND_WORKFLOW = "workflow"
+KIND_OUTPUTS = "outputs"
+PUBLISH_DATASETS_STEP_NAME = "Publish datasets"
 UNNAMED_STEP = "Unnamed step"
 
 # (manifest file, step name) — order matches WorkflowExecutor.install_dependencies
@@ -33,7 +35,7 @@ def dependency_step_names(workspace_dir: str) -> list[str]:
     return [name for manifest, name in DEPENDENCY_STEPS if Path(workspace_dir, manifest).exists()]
 
 
-def build_step_plan(workflow: dict, workspace_dir: str) -> list[dict]:
+def build_step_plan(workflow: dict, workspace_dir: str, publish_datasets: bool = False) -> list[dict]:
     plan = [_planned(0, SETUP_STEP_NAME, KIND_SETUP)]
     for name in dependency_step_names(workspace_dir):
         plan.append(_planned(len(plan), name, KIND_DEPENDENCY))
@@ -49,9 +51,11 @@ def build_step_plan(workflow: dict, workspace_dir: str) -> list[dict]:
                 continue_on_error=step.get("continue_on_error", False),
             )
         )
+    if publish_datasets:
+        plan.append(_planned(len(plan), PUBLISH_DATASETS_STEP_NAME, KIND_OUTPUTS))
     return plan
 
 
 def first_workflow_index(plan: list[dict]) -> int:
     """Index of the first workflow-kind step (== number of setup + dependency steps)."""
-    return sum(1 for step in plan if step["kind"] != KIND_WORKFLOW)
+    return sum(1 for step in plan if step["kind"] in (KIND_SETUP, KIND_DEPENDENCY))
