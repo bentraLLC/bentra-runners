@@ -42,15 +42,6 @@ class SecretsClientTests(unittest.TestCase):
         )
         self.assertEqual(env, {"DB_PASS": "s3cret", "REGION": "us-east-1"})
 
-    def test_process_kind_uses_process_url(self):
-        client, session = self._make_client()
-        session.get.return_value = _response(200, {"ok": True, "variables": []})
-
-        self.assertEqual(client.fetch_run_secrets("run-9", kind="process"), {})
-        session.get.assert_called_once_with(
-            "https://api.example.com/api/v1/runner/processes/runs/run-9/secrets/", timeout=15
-        )
-
     def test_404_raises_not_authorized(self):
         client, session = self._make_client()
         session.get.return_value = _response(404, {"ok": False, "error": "Run not found"})

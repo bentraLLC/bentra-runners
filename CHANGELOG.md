@@ -5,6 +5,17 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-09-27
+
+### Removed
+- **Process jobs.** Bentra retired processes in favour of job workflows (job datasets plan,
+  Phase 6). `process_worker.py` is gone, along with the `kind == "process"` dispatch, the
+  `/processes/runs/<id>/secrets/` route in `SecretsClient` and the `kind` parameter on the
+  connector-token request (Bentra now scopes it by `job_id` alone). Every job is a workflow
+  attempt (`kind: "run"`).
+- Deploy together with a Bentra build that has processes removed; older Bentra builds keep
+  working with 0.8.0 as long as they never dispatch a process job.
+
 ## [0.7.0] - 2026-09-27
 
 ### Added

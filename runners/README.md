@@ -17,7 +17,6 @@ Bentra API → Kubernetes KEDA ScaledJob → ephemeral worker pods (one per job)
 | `orchestrator.py` | Docker orchestrator — polls API, spawns worker containers |
 | `Dockerfile` | Worker image (Python 3.11, kubectl, tfenv, tofuenv) |
 | `Dockerfile.orchestrator` | Orchestrator image (Python 3.11-slim, requests, docker SDK) |
-| `process_worker.py` | Process jobs — single-shot data lookups (form dropdown options) |
 | `secrets_client.py` | Fetches resolved run variables from Bentra API (runners never contact OpenBao) |
 | `vcs_credentials_client.py` | VCS token fetch from Bentra API, scoped to the current run |
 | `kubernetes_deployment/` | K8s manifests (ConfigMap, Secret, ServiceAccount, ScaledJob) |

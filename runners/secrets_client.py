@@ -5,31 +5,24 @@ class SecretsClient:
     """Fetch resolved variables for a run from the Bentra API.
 
     Runners never talk to OpenBao. Bentra resolves variable collections and
-    workflow/process variables server-side and returns plaintext values scoped
+    workflow variables server-side and returns plaintext values scoped
     to a RUNNING run that this runner's pool currently holds.
     """
 
-    _PATHS = {
-        "run": "/api/v1/runner/runs/{run_id}/secrets/",
-        "process": "/api/v1/runner/processes/runs/{run_id}/secrets/",
-    }
+    _PATH = "/api/v1/runner/runs/{run_id}/secrets/"
 
     def __init__(self, api_url: str, session: requests.Session):
         self._api_url = api_url.rstrip("/")
         self._session = session
 
-    def fetch_run_secrets(self, run_id: str, kind: str = "run") -> dict[str, str]:
+    def fetch_run_secrets(self, run_id: str) -> dict[str, str]:
         """Return `{ENV_KEY: value}` for the run. Keys are uppercased for env injection.
 
         Raises RuntimeError on any failure (network, 404, 502, malformed body).
         """
-        path = self._PATHS.get(kind)
-        if path is None:
-            raise RuntimeError(f"Unknown run kind for secrets fetch: {kind}")
-
         try:
             resp = self._session.get(
-                f"{self._api_url}{path.format(run_id=run_id)}", timeout=15
+                f"{self._api_url}{self._PATH.format(run_id=run_id)}", timeout=15
             )
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Failed to fetch run secrets: {e}")

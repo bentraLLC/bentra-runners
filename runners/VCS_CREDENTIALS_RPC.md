@@ -14,8 +14,7 @@ by the REST job-poll API migration, and credential fetch moved to REST alongside
 ## Runner Files
 
 - HTTP client: `runners/vcs_credentials_client.py`
-- Worker integration: `runners/worker.py` (`WorkflowRunner.process_job`,
-  `process_worker.py::run_process_job`)
+- Worker integration: `runners/worker.py` (`WorkflowRunner.process_job`)
 - Clone-URL credential injection: `worker.py::_inject_clone_credentials` /
   `_CLONE_USERINFO_BUILDERS`
 
@@ -85,27 +84,27 @@ is silently not injected into the URL) rather than guessing an auth scheme.
 
 ## Run-scoped access (0.4.0+)
 
-From 0.4.0 the runner passes `?run_id=<job_id>&kind=deployment|process` on the
-connector-token request. Bentra verifies the run is RUNNING, belongs to the
+From 0.4.0 the runner scopes the connector-token request to the job it holds
+(0.8.0: `?job_id=<attempt id>`; the `kind` param went away with process jobs).
+Bentra verifies the run is RUNNING, belongs to the
 runner's org and pool, and that the connector is the one attached to that run's
-workflow/process; otherwise it returns 404. Unscoped requests are still accepted
+workflow; otherwise it returns 404. Unscoped requests are still accepted
 by Bentra for one release (logged as legacy) and will then be rejected.
 
 # Run Variables (Secrets) Fetch
 
-Variable collections and workflow/process variables follow the same model as
+Variable collections and workflow variables follow the same model as
 VCS credentials: the job payload carries **no values and no secret-store paths**
 (the `openbao` block is deprecated and descriptive only). The runner never
 contacts OpenBao.
 
 - HTTP client: `runners/secrets_client.py` (`SecretsClient.fetch_run_secrets`)
 - Called once per job, after dependency install and before the first step
-  (`worker.py::process_job`, `process_worker.py::run_process_job`).
+  (`worker.py::process_job`).
 
 ## Request
 
-`GET /api/v1/runner/runs/<job_id>/secrets/` (deployments) or
-`GET /api/v1/runner/processes/runs/<run_id>/secrets/` (processes),
+`GET /api/v1/runner/runs/<job_id>/secrets/`,
 Bearer-authenticated with `BENTRA_RUNNER_TOKEN`.
 
 ## Response
@@ -117,7 +116,7 @@ Bearer-authenticated with `BENTRA_RUNNER_TOKEN`.
 ```
 
 Bentra resolves collections in their attached order (higher order wins), then
-workflow/process variables override on key collision. Any unreadable secret
+workflow variables override on key collision. Any unreadable secret
 fails the whole request with `502 {"ok": false, "error": "…"}` — partial
 results are never returned. A run that is not RUNNING, or not held by the
 caller's pool, returns `404`.

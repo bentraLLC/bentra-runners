@@ -48,13 +48,13 @@ class VCSCredentialsClientTests(unittest.TestCase):
         token = client.fetch_token("connector-abc")
         self.assertEqual(token, "ghp_abc123")
 
-    def test_scopes_request_to_held_job_with_run_kind_by_default(self):
+    def test_scopes_request_to_held_job(self):
         client, session = self._make_client()
         session.get.return_value = self._make_ok_response(
             {"ok": True, "token": "ghp_abc123", "auth_type": "pat"}
         )
         client.fetch_token("connector-abc", job_id="job-1")
-        self.assertEqual(session.get.call_args.kwargs["params"], {"job_id": "job-1", "kind": "run"})
+        self.assertEqual(session.get.call_args.kwargs["params"], {"job_id": "job-1"})
 
     def test_upstream_failure_raises_clear_error(self):
         client, session = self._make_client()

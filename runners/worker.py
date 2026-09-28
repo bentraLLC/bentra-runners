@@ -1417,11 +1417,7 @@ class WorkflowRunner:
                             logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
                             time.sleep(5)
                             continue
-                        if job.get("kind") == "process":
-                            from process_worker import run_process_job
-                            self.last_job_success = run_process_job(self, job)
-                        else:
-                            self.process_job(job)
+                        self.process_job(job)
                     else:
                         logger.error(f"Unexpected status {resp.status_code}, retrying in 5s")
                         time.sleep(5)
@@ -1461,13 +1457,8 @@ class WorkflowRunner:
             return EXIT_INFRASTRUCTURE
 
         job = resp.json()
-        if job.get("kind") == "process":
-            _report_health("active", mode="ephemeral", job_id=job.get("job_id"))
-            from process_worker import run_process_job
-            self.last_job_success = run_process_job(self, job)
-        else:
-            _report_health("active", mode="ephemeral", job_id=job.get("job_id"))
-            self.process_job(job)
+        _report_health("active", mode="ephemeral", job_id=job.get("job_id"))
+        self.process_job(job)
         return EXIT_SUCCESS if self.last_job_success else EXIT_JOB_FAILURE
 
 

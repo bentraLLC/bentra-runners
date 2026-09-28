@@ -8,14 +8,13 @@ class VCSCredentialsClient:
         self._api_url = api_url.rstrip("/")
         self._session = session
 
-    def fetch_token(self, connector_id: str, job_id: str = "", kind: str = "run") -> str:
+    def fetch_token(self, connector_id: str, job_id: str = "") -> str:
         """Fetch VCS token from Bentra API.
 
         Args:
             connector_id: The VCS connector UUID.
-            job_id: The held job (workflow attempt or process run) this token is for.
-                Bentra scopes the token to a job the pool currently holds.
-            kind: "run" (workflow attempt) or "process".
+            job_id: The held attempt this token is for. Bentra scopes the token to an
+                attempt the pool currently holds.
 
         Returns:
             The VCS token string.
@@ -23,7 +22,7 @@ class VCSCredentialsClient:
         Raises:
             RuntimeError on failure (404, 502, missing token, etc).
         """
-        params = {"job_id": job_id, "kind": kind} if job_id else None
+        params = {"job_id": job_id} if job_id else None
         try:
             resp = self._session.get(
                 f"{self._api_url}/api/v1/runner/connectors/{connector_id}/token/",
