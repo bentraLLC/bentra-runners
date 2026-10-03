@@ -914,6 +914,13 @@ def _write_source_files(workspace_dir: str, files: list) -> str | None:
     return None
 
 
+def _clone_ref(repo: dict) -> str:
+    """Tag-tracking workflows run the pinned tag; everything else runs the branch head."""
+    if repo.get("tracking_mode") == "tag" and repo.get("tag"):
+        return repo["tag"]
+    return repo["branch"]
+
+
 class WorkflowRunner:
     """Main workflow runner that processes jobs from Bentra API"""
 
@@ -940,6 +947,16 @@ class WorkflowRunner:
         if not secret:
             return value
         return str(value).replace(secret, "***")
+
+    @staticmethod
+    def head_commit_sha(repo_dir) -> str:
+        """SHA of the checked-out commit, so Bentra can attribute the run to the exact code;
+        "" when it cannot be read (never fails the job)."""
+        try:
+            return Repo(repo_dir).head.commit.hexsha
+        except Exception as e:
+            logger.warning("Could not read HEAD commit in %s: %s", repo_dir, e)
+            return ""
 
     def clone_repository(self, repo_url, branch, token, target_dir, vcs_type="github", execution_logger=None):
         """Clone a repository with retry logic, authenticating per the connector's vcs_type."""
@@ -1014,6 +1031,7 @@ class WorkflowRunner:
             "error": result.get("error", ""),
             "started_at": result["started_at"],
             "completed_at": result["completed_at"],
+            "commit_sha": result.get("commit_sha", ""),
             "runner_version": __version__,
         }
         try:
@@ -1219,7 +1237,7 @@ class WorkflowRunner:
         vcs_type = vcs_connector.get("vcs_type", "github") if vcs_connector else "github"
         clone_success = self.clone_repository(
             job["repo"]["url"],
-            job["repo"]["branch"],
+            _clone_ref(job["repo"]),
             clone_token,
             workspace_dir,
             vcs_type=vcs_type,
@@ -1228,6 +1246,7 @@ class WorkflowRunner:
         if not clone_success:
             _fail(result, "Failed to clone repository after 3 attempts")
             return None
+        result["commit_sha"] = self.head_commit_sha(workspace_dir)
 
         # Bento sends the path under `repo`; older control planes sent it at the top level.
         return (

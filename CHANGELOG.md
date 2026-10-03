@@ -5,6 +5,19 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-10-03
+
+### Added
+- **Commit SHA on completion.** After cloning a VCS workflow the runner reads the checked-out
+  `HEAD` and sends it as `commit_sha` in the completion payload (`""` for Bento-managed local
+  sources or when it cannot be read). Bentra uses it to attribute each attempt to the exact
+  code that ran, which drives per-version success rates. Older Bentra builds ignore the field.
+
+### Fixed
+- **Tag-tracking workflows now run the tag.** The runner always cloned `repo.branch`, so a
+  workflow pinned to a tag silently ran the branch head. It now clones `repo.tag` when
+  `tracking_mode` is `tag` (falling back to the branch if no tag is set).
+
 ## [0.8.0] - 2026-09-27
 
 ### Removed
