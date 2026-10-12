@@ -84,6 +84,6 @@ USER appuser
 # Execute workflows in workspace directory
 WORKDIR /workspace
 
-# Start the RabbitMQ worker
+# Start the worker
 ENTRYPOINT ["python3", "/app/worker.py"]
 

@@ -1,8 +1,6 @@
 # Runner VCS Credentials Fetch
 
 This runner fetches clone credentials synchronously over REST at execution time.
-(Historical note: an earlier design used RabbitMQ RPC for this; that was replaced
-by the REST job-poll API migration, and credential fetch moved to REST alongside it.)
 
 ## Why
 

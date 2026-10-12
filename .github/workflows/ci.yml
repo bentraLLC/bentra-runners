@@ -34,12 +34,10 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: |
-            runners/requirements.txt
-            runners/tests/requirements.txt
+          cache-dependency-path: runners/requirements.txt
 
       - name: Install dependencies
-        run: pip install pytest -r runners/requirements.txt -r runners/tests/requirements.txt
+        run: pip install pytest -r runners/requirements.txt
 
       - name: Run tests
         run: python -m pytest runners/tests/ -v
