@@ -5,6 +5,13 @@ All notable changes to the bentra-runner image and Helm chart are documented her
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-10-11
+
+### Fixed
+- **Run completion is retried.** A completion lost to a network error or a 5xx (a Bentra
+  deploy or reload) left the run stuck `running`. The runner now retries up to 5 times with
+  backoff (2+4+8+16s); a 4xx is final. Bentra's completion endpoint is idempotent per attempt.
+
 ## [0.9.0] - 2026-10-03
 
 ### Added
