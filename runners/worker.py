@@ -46,6 +46,7 @@ _tls_verify_raw = os.environ.get('BENTRA_TLS_VERIFY', 'true').lower()
 BENTRA_TLS_VERIFY = _tls_verify_raw not in ('false', '0', 'no')
 EXECUTION_TIMEOUT = int(os.environ.get('EXECUTION_TIMEOUT', 1800))  # 30 minutes
 STEP_TIMEOUT = int(os.environ.get('STEP_TIMEOUT', 300))  # 5 minutes
+COMPLETION_ATTEMPTS = 5  # backoff 2+4+8+16s: rides out a Bentra deploy or reload
 
 # Log streaming configuration
 LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() == 'true'
@@ -1022,7 +1023,7 @@ class WorkflowRunner:
             logger.exception(f"Failed to parse workflow YAML: {e}")
             return None
 
-    def post_completion(self, job_id: str, result: dict) -> None:
+    def post_completion(self, job_id: str, result: dict, sleep=time.sleep) -> None:
         """Post job completion result to Bentra API."""
         payload = {
             "run_id": result["run_id"],
@@ -1034,16 +1035,24 @@ class WorkflowRunner:
             "commit_sha": result.get("commit_sha", ""),
             "runner_version": __version__,
         }
-        try:
-            resp = self._session.post(
-                f"{BENTRA_API_URL}/api/v1/runner/runs/{job_id}/complete/",
-                json=payload,
-                timeout=30,
-            )
-            resp.raise_for_status()
-            logger.info(f"Posted completion for job {job_id}")
-        except Exception as e:
-            logger.error(f"Failed to post completion: {e}")
+        url = f"{BENTRA_API_URL}/api/v1/runner/runs/{job_id}/complete/"
+        # Completion is idempotent server-side, so network errors and 5xx (e.g. a deploy)
+        # are retried with backoff; a lost completion would leave the run stuck "running".
+        for attempt in range(1, COMPLETION_ATTEMPTS + 1):
+            try:
+                resp = self._session.post(url, json=payload, timeout=30)
+            except requests.RequestException as e:
+                error = str(e)
+            else:
+                if resp.status_code < 300:
+                    logger.info(f"Posted completion for job {job_id}")
+                    return
+                error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                if resp.status_code < 500:
+                    break
+            if attempt < COMPLETION_ATTEMPTS:
+                sleep(2 ** attempt)
+        logger.error(f"Failed to post completion: {error}")
 
     def process_job(self, job: dict) -> None:
         """Process a workflow job: set up the workspace, report the step plan to

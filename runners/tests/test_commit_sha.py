@@ -48,6 +48,7 @@ class CompletionCarriesCommitShaTests(unittest.TestCase):
     def test_post_completion_payload_includes_commit_sha(self):
         runner = WorkflowRunner()
         runner._session = MagicMock()
+        runner._session.post.return_value.status_code = 200
         runner.post_completion("job-1", {
             "run_id": "run-1", "status": "success", "steps": [], "error": "",
             "started_at": "a", "completed_at": "b", "commit_sha": SHA,
