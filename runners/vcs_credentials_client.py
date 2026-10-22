@@ -1,5 +1,7 @@
 import requests
 
+from http_retry import send_with_retry
+
 
 class VCSCredentialsClient:
     ALLOWED_AUTH_TYPES = {"pat", "github_app"}
@@ -24,11 +26,11 @@ class VCSCredentialsClient:
         """
         params = {"job_id": job_id} if job_id else None
         try:
-            resp = self._session.get(
+            resp = send_with_retry(lambda: self._session.get(
                 f"{self._api_url}/api/v1/runner/connectors/{connector_id}/token/",
                 params=params,
                 timeout=15,
-            )
+            ))
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Failed to fetch VCS token: {e}")
 

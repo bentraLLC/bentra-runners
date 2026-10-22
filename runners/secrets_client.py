@@ -1,5 +1,7 @@
 import requests
 
+from http_retry import send_with_retry
+
 
 class SecretsClient:
     """Fetch resolved variables for a run from the Bentra API.
@@ -21,9 +23,9 @@ class SecretsClient:
         Raises RuntimeError on any failure (network, 404, 502, malformed body).
         """
         try:
-            resp = self._session.get(
+            resp = send_with_retry(lambda: self._session.get(
                 f"{self._api_url}{self._PATH.format(run_id=run_id)}", timeout=15
-            )
+            ))
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Failed to fetch run secrets: {e}")
 

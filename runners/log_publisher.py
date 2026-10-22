@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 
 import requests
 
+from http_retry import SETUP_ATTEMPTS, send_with_retry
+
 logger = logging.getLogger(__name__)
 
 LOG_BATCH_SIZE = int(os.environ.get("LOG_BATCH_SIZE", 10))
@@ -35,7 +37,7 @@ class LogPublisher:
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
 
-        if not self._post({"type": "stream_start", "attempt": attempt}):
+        if not self._post({"type": "stream_start", "attempt": attempt}, retries=SETUP_ATTEMPTS):
             logger.warning("LogPublisher: failed to send stream_start — log streaming disabled")
             self._failed = True
             return
@@ -84,18 +86,16 @@ class LogPublisher:
         if self._failed:
             return False, "log stream unavailable; cannot submit step plan"
         self._flush_batch()
+        payload = {
+            "type": "steps_planned",
+            "steps": steps,
+            **({"outputs": outputs} if outputs else {}),
+            **({"inputs": inputs} if inputs else {}),
+        }
         try:
-            resp = requests.post(
-                self._url,
-                json={
-                    "type": "steps_planned",
-                    "steps": steps,
-                    **({"outputs": outputs} if outputs else {}),
-                    **({"inputs": inputs} if inputs else {}),
-                },
-                headers=self._headers,
-                timeout=REQUEST_TIMEOUT,
-            )
+            resp = send_with_retry(lambda: requests.post(
+                self._url, json=payload, headers=self._headers, timeout=REQUEST_TIMEOUT,
+            ))
         except requests.RequestException as exc:
             return False, f"failed to submit step plan: {exc}"
         body = _json_or_empty(resp)
@@ -136,16 +136,15 @@ class LogPublisher:
             self._post({"type": "log_batch", "lines": lines})
 
     def _post(self, payload: dict, retries: int = 1) -> bool:
-        for _ in range(retries):
-            try:
-                resp = requests.post(
-                    self._url, json=payload, headers=self._headers, timeout=REQUEST_TIMEOUT
-                )
-                resp.raise_for_status()
-                return True
-            except requests.RequestException:
-                logger.debug("LogPublisher: failed to publish %s", payload.get("type"))
-        return False
+        try:
+            resp = send_with_retry(lambda: requests.post(
+                self._url, json=payload, headers=self._headers, timeout=REQUEST_TIMEOUT
+            ), attempts=retries)
+            resp.raise_for_status()
+            return True
+        except requests.RequestException:
+            logger.debug("LogPublisher: failed to publish %s", payload.get("type"))
+            return False
 
     def close(self, status: str = "success") -> None:
         """Stop the flush thread, drain remaining items, publish ``stream_end``."""
