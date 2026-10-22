@@ -54,6 +54,11 @@ resources:
 workspace:
   size: "5Gi"
 
+# Seconds a runner pod gets to finish its job after SIGTERM (rolling update, scale-down,
+# node drain). Empty: config.executionTimeout + config.stepTimeout + 300. Raise it if
+# Bentra sends longer per-job timeouts.
+terminationGracePeriodSeconds: ""
+
 config:
   executionTimeout: "1800"
   stepTimeout: "300"

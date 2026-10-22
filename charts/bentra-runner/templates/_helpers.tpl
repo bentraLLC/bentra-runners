@@ -58,3 +58,11 @@ Service account name.
 {{- include "bentra-runner.fullname" . }}
 {{- end }}
 {{- end }}
+
+{{/*
+Seconds a runner gets after SIGTERM: it stops claiming jobs and finishes the one in progress.
+Default: the workflow timeout + one step timeout + 5 minutes for setup and completion.
+*/}}
+{{- define "bentra-runner.terminationGracePeriodSeconds" -}}
+{{- .Values.terminationGracePeriodSeconds | default (add (int .Values.config.executionTimeout) (int .Values.config.stepTimeout) 300) -}}
+{{- end }}

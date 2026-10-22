@@ -5,6 +5,7 @@ import socket
 import subprocess
 import tempfile
 import shutil
+import signal
 import time
 import logging
 import sys
@@ -87,6 +88,19 @@ RUNNER_LABELS: str = os.environ.get("BENTRA_RUNNER_LABELS", "")
 # Shared by the poll loop (records outcomes) and the health server's /ready
 # handler (reads live state) — see control_plane_health.py.
 _connectivity = ConnectivityTracker()
+
+# Set by SIGTERM/SIGINT: stop claiming jobs, finish the one in progress, exit 0. Python is
+# PID 1 in the container, which ignores SIGTERM unless a handler is installed.
+_stopping = threading.Event()
+
+
+def _request_stop(signum, _frame) -> None:
+    if not _stopping.is_set():
+        logger.info(
+            f"Received {signal.Signals(signum).name}: claiming no new jobs; "
+            "the job in progress (if any) runs to completion"
+        )
+    _stopping.set()
 
 
 def _report_health(status: str, mode: str = "continuous", job_id: str | None = None) -> None:
@@ -1460,44 +1474,45 @@ class WorkflowRunner:
     def start_consuming(self):
         """Start consuming jobs from Bentra API (continuous mode)"""
         logger.info(f"Starting continuous runner, polling {BENTRA_API_URL}...")
-        try:
-            while True:
-                try:
-                    resp = self._session.get(
-                        f"{BENTRA_API_URL}/api/v1/runner/jobs/next/",
-                        timeout=35,
+        while not _stopping.is_set():
+            try:
+                resp = self._session.get(
+                    f"{BENTRA_API_URL}/api/v1/runner/jobs/next/",
+                    timeout=35,
+                )
+                if resp.status_code == 204:
+                    _connectivity.record_success()
+                    continue  # poll renewed presence; re-poll immediately
+                if resp.ok:
+                    _connectivity.record_success()
+                    try:
+                        job = resp.json()
+                    except ValueError as e:
+                        logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
+                        _stopping.wait(5)
+                        continue
+                    # Claimed already, even if a stop arrived during the poll: Bento has
+                    # no way to hand it back, so it runs before the loop exits.
+                    self.process_job(job)
+                else:
+                    _connectivity.record_failure(resp=resp)
+                    logger.error(
+                        f"Unexpected status {resp.status_code}, retrying in 5s: "
+                        f"{(resp.text or '')[:200]}"
                     )
-                    if resp.status_code == 204:
-                        _connectivity.record_success()
-                        continue  # poll renewed presence; re-poll immediately
-                    if resp.ok:
-                        _connectivity.record_success()
-                        try:
-                            job = resp.json()
-                        except ValueError as e:
-                            logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
-                            time.sleep(5)
-                            continue
-                        self.process_job(job)
-                    else:
-                        _connectivity.record_failure(resp=resp)
-                        logger.error(
-                            f"Unexpected status {resp.status_code}, retrying in 5s: "
-                            f"{(resp.text or '')[:200]}"
-                        )
-                        if _connectivity.should_exit():
-                            logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
-                            sys.exit(EXIT_INFRASTRUCTURE)
-                        time.sleep(5)
-                except requests.exceptions.RequestException as e:
-                    _connectivity.record_failure(exc=e)
-                    logger.error(f"Poll request failed: {e}, retrying in 5s")
                     if _connectivity.should_exit():
                         logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
                         sys.exit(EXIT_INFRASTRUCTURE)
-                    time.sleep(5)
-        except KeyboardInterrupt:
-            logger.info("Shutting down gracefully...")
+                    _stopping.wait(5)
+            except requests.exceptions.RequestException as e:
+                _connectivity.record_failure(exc=e)
+                logger.error(f"Poll request failed: {e}, retrying in 5s")
+                if _connectivity.should_exit():
+                    logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
+                    sys.exit(EXIT_INFRASTRUCTURE)
+                _stopping.wait(5)
+        logger.info("Stopped claiming jobs; no job in progress. Exiting.")
+        _report_health("idle", mode="continuous")
 
     def process_single_job(self):
         """
@@ -1560,7 +1575,7 @@ def start_health_server(port=8080):
             elif self.path == '/ready':
                 # Readiness probe - reflects real control-plane connectivity
                 # state tracked by _connectivity, not just "server is running".
-                ready = _connectivity.is_ready()
+                ready = _connectivity.is_ready() and not _stopping.is_set()
                 self.send_response(200 if ready else 503)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
@@ -1679,6 +1694,8 @@ def main():
 
     args = parse_args()
     _print_banner(__version__, "continuous" if args.continuous else "ephemeral")
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
 
     runner = WorkflowRunner()
 

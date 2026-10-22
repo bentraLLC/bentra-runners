@@ -112,6 +112,9 @@ def _print_banner(version: str) -> None:
 
 # ── Orchestrator ──────────────────────────────────────────────────────────────
 
+DRAIN_CHECK_SECONDS = 2
+
+
 class Orchestrator:
     """
     Polls Bentra API for jobs and dispatches each to a fresh Docker worker
@@ -189,8 +192,21 @@ class Orchestrator:
         except KeyboardInterrupt:
             pass
         finally:
-            logger.info("Orchestrator shutting down — waiting for active workers to finish")
+            self._drain()
             self._report_health("idle")
+
+    def _drain(self) -> None:
+        """Shutting down: claim nothing new, but start every job already claimed (Bento can't
+        take one back) and wait until all worker containers have finished."""
+        logger.info("Orchestrator shutting down — finishing claimed jobs and active workers")
+        while True:
+            self._dispatch_queued_jobs()
+            with self._lock:
+                active_count = len(self._active)
+            if active_count == 0 and self._job_queue.empty():
+                break
+            time.sleep(DRAIN_CHECK_SECONDS)  # the monitor thread prunes finished containers
+        logger.info("All workers finished")
 
     # ── Polling ───────────────────────────────────────────────────────────────
 

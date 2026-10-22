@@ -25,6 +25,7 @@ spec:
         {{- end }}
       spec:
         serviceAccountName: {{ include "bentra-runner.serviceAccountName" . }}
+        terminationGracePeriodSeconds: {{ include "bentra-runner.terminationGracePeriodSeconds" . }}
         automountServiceAccountToken: true
         restartPolicy: Never
         {{- with .Values.imagePullSecrets }}
