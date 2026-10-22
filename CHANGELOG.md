@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-10-22
+
+### Fixed
+- **Secrets no longer reach the runner's own log.** 0.10.0 masked what it sent to Bentra,
+  but step output, exceptions and audit records went to the pod log unmasked. A logging
+  filter now masks the job's secret values (and its clone token) in every console record.
+- **Graceful shutdown.** On SIGTERM (rolling update, scale-down, node drain) the runner stops
+  claiming jobs, finishes the one in progress (including one its last poll claimed) and
+  exits 0, instead of claiming new work until it was killed mid-run. The orchestrator starts
+  every claimed job and waits for its workers.
+- The Helm chart sets `terminationGracePeriodSeconds` (default
+  `config.executionTimeout + config.stepTimeout + 300`, override with
+  `terminationGracePeriodSeconds`).
+
 ## [0.10.0] - 2026-10-22
 
 ### Added
