@@ -1,5 +1,5 @@
 {{- if .Values.deployment.enabled }}
-# Always-on runner — connects to Bentra's WebSocket and processes jobs as dispatched.
+# Always-on runner — long-polls Bentra over HTTPS and processes jobs as they arrive.
 # Default mode. No external dependencies beyond the runner token and control plane URL.
 apiVersion: apps/v1
 kind: Deployment

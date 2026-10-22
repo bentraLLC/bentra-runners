@@ -7,7 +7,6 @@ metadata:
     {{- include "bentra-runner.labels" . | nindent 4 }}
 data:
   BENTRA_API_URL: {{ .Values.runner.controlPlane | quote }}
-  BENTRA_WS_URL: {{ .Values.runner.wsUrl | quote }}
   EXECUTION_TIMEOUT: {{ .Values.config.executionTimeout | quote }}
   STEP_TIMEOUT: {{ .Values.config.stepTimeout | quote }}
   LOG_LEVEL: {{ .Values.config.logLevel | quote }}

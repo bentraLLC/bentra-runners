@@ -35,7 +35,6 @@ helm upgrade --install bentra-runner ./charts/bentra-runner \
   --set image.pullPolicy=Never \
   --set runner.token="$TOKEN" \
   --set runner.controlPlane="$CONTROL_PLANE" \
-  --set runner.wsUrl="${CONTROL_PLANE/http/ws}" \
   --set config.tlsVerify="false" \
   --set deployment.replicas="$REPLICAS"
 

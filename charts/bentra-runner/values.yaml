@@ -13,7 +13,6 @@ runner:
   # Required: RunnerToken from Bentra UI (format: rnr_...)
   token: ""
   controlPlane: "https://app.bentra.io"
-  wsUrl: "wss://app.bentra.io"
 
 nameOverride: ""
 fullnameOverride: ""
@@ -25,7 +24,7 @@ serviceAccount:
   name: ""
 
 # Deployment — always-on worker (default mode, no external dependencies)
-# The runner connects to Bentra's WebSocket and processes jobs as they are dispatched.
+# The runner long-polls Bentra over HTTPS (outbound 443 only) and processes jobs as they arrive.
 # Works on any Kubernetes cluster with no additional tooling required.
 deployment:
   enabled: true
