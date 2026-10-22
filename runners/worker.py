@@ -75,6 +75,8 @@ def child_env_base() -> dict:
 
 __version__ = os.getenv("RUNNER_VERSION", "dev")
 
+VARIABLES_FILE = "bento_variables.json"
+
 RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
 RUNNER_NAME: str = os.environ.get("BENTRA_RUNNER_NAME", "") or RUNNER_INSTANCE_ID
 RUNNER_LABELS: str = os.environ.get("BENTRA_RUNNER_LABELS", "")
@@ -478,6 +480,7 @@ class WorkflowExecutor:
         self.execution_id = execution_id
         self.workflow_id = workflow_id
         self.openbao_secrets = openbao_secrets or {}
+        self.variables = {}  # env name -> value, "Treat as JSON" ones parsed (SecretsClient)
         self.log_publisher = log_publisher
         self.datasets_dir = None  # set by process_job when the workflow declares datasets
         self.inputs_dir = None  # set by process_job when the workflow reads other jobs' datasets
@@ -520,6 +523,8 @@ class WorkflowExecutor:
             env['BENTRA_DATASETS'] = self.datasets_dir
         if self.inputs_dir:
             env['BENTRA_INPUTS'] = self.inputs_dir
+        if self.variables:
+            env['BENTRA_VARIABLES'] = str(self.workspace_dir / VARIABLES_FILE)
 
         return env
 
@@ -550,6 +555,14 @@ class WorkflowExecutor:
         # bento_inputs.json — normalized form_data as typed JSON
         json_path = self.workspace_dir / 'bento_inputs.json'
         json_path.write_text(_json.dumps(self.form_data, indent=2))
+
+        # bento_variables.json — every variable, "Treat as JSON" ones as real lists/objects.
+        # Owner-only: it holds secret values (already in the step env).
+        if self.variables:
+            variables_path = self.workspace_dir / VARIABLES_FILE
+            fd = os.open(variables_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                _json.dump(self.variables, f, indent=2)
 
     def setup_workflow_tools(self):
         """Setup tool versions specified in workflow YAML"""
@@ -1349,6 +1362,7 @@ class WorkflowRunner:
         # never contacts the secret store directly.
         try:
             executor.openbao_secrets = self.secrets_client.fetch_run_secrets(job_id)
+            executor.variables = self.secrets_client.variables
         except RuntimeError as e:
             _fail(result, f"Secret fetch failed: {e}")
             return False

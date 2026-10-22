@@ -1,3 +1,5 @@
+import json
+
 import requests
 
 from http_retry import send_with_retry
@@ -17,8 +19,10 @@ class SecretsClient:
     def __init__(self, api_url: str, session: requests.Session):
         self._api_url = api_url.rstrip("/")
         self._session = session
-        # Mask strings for the secret values of the last fetch (masking.mask_values).
+        # From the last fetch: mask strings for secret values (masking.mask_values), and
+        # every variable by env name with "Treat as JSON" values parsed.
         self.secret_values: tuple = ()
+        self.variables: dict = {}
 
     def fetch_run_secrets(self, run_id: str) -> dict[str, str]:
         """Return `{ENV_KEY: value}` for the run. Keys are uppercased for env injection.
@@ -51,16 +55,30 @@ class SecretsClient:
             raise RuntimeError("Run secrets response missing 'variables' list")
 
         env: dict[str, str] = {}
+        typed: dict = {}
         secrets: list[str] = []
         for entry in variables:
             key = entry.get("key") if isinstance(entry, dict) else None
             if not isinstance(key, str) or not key:
                 raise RuntimeError("Run secrets response contained a variable without a key")
-            env[key.upper()] = str(entry.get("value", ""))
+            name = key.upper()
+            raw = str(entry.get("value", ""))
+            typed[name] = _json_value(name, raw) if entry.get("treat_as_json") else raw
+            # JSON variables reach the env as compact one-line JSON (`echo "$X" | jq`).
+            env[name] = raw if typed[name] is raw else json.dumps(typed[name], separators=(",", ":"))
             if entry.get("is_secret"):
-                secrets.append(env[key.upper()])
+                secrets.extend({raw, env[name]})
         self.secret_values = mask_values(secrets)
+        self.variables = typed
         return env
+
+
+def _json_value(name: str, raw: str):
+    """A variable marked "Treat as JSON": a list, object, number, bool or null."""
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RuntimeError(f"Variable {name} is marked JSON but its value is not valid JSON")
 
 
 def _error_from(resp) -> str:

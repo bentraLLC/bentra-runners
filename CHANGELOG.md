@@ -14,6 +14,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   streamed log lines and in the completion's `steps[]` and `error`. Values shorter than 4
   characters aren't masked; each line of a multi-line secret is. Bentra masks again on
   ingestion.
+- **JSON variables.** A variable marked "Treat as JSON" (a list, object, number, bool or null)
+  reaches the step env as compact one-line JSON, and every variable is written to
+  `bento_variables.json` (owner-only, path in `BENTRA_VARIABLES`) with JSON ones as real
+  values. A JSON variable that doesn't parse fails setup.
 - **Job runtime variables reach steps.** `runtime_variables` from a job trigger are now
   exported like form values (env vars and `bento_inputs.json`); `form_data` wins on a clash.
 
