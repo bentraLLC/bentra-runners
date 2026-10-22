@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 import requests
 
 from http_retry import SETUP_ATTEMPTS, send_with_retry
-from masking import mask
+from masking import active, mask
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,6 @@ class LogPublisher:
         self._url = f"{api_url}/api/v1/runner/runs/{job_id}/logs/"
         self._headers = headers
         self._attempt = attempt
-        self.masks: tuple = ()  # secret values to hide (masking.mask_values), set after setup
         self._failed = False
         self._closed = False
         self._seq = 0
@@ -65,7 +64,7 @@ class LogPublisher:
             "seq": seq,
             "step_name": step_name,
             "stream": stream,
-            "content": mask(content, self.masks),
+            "content": mask(content, active()),
             "timestamp": _utc_now(),
         }
         if step_index is not None:

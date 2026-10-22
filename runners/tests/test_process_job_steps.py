@@ -9,6 +9,7 @@ if str(RUNNERS_DIR) not in sys.path:
     sys.path.insert(0, str(RUNNERS_DIR))
 
 from test_worker_workflow_path import _build_job, _mock_executor  # noqa: E402
+import masking  # noqa: E402
 from worker import WorkflowRunner  # noqa: E402
 
 
@@ -230,4 +231,5 @@ class InputsAndMaskingTests(ProcessJobHarness):
         ))
         self.run_job_capturing_executor(_build_job())
         self.assertEqual(sent["steps"][-1]["stdout"], "key=***")
-        self.assertEqual(self.publisher.masks, ("sk-live-123",))
+        # The job's values stop being masked once it is done.
+        self.assertEqual(masking.active(), ())

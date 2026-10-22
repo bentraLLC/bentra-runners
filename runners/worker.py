@@ -25,6 +25,7 @@ from secrets_client import SecretsClient
 import datasets as job_datasets
 from step_plan import KIND_DEPENDENCY, KIND_OUTPUTS, KIND_WORKFLOW, SETUP_STEP_NAME, build_step_plan, first_workflow_index
 from control_plane_health import ConnectivityTracker
+import masking
 from masking import mask, mask_steps
 from vcs_credentials_client import VCSCredentialsClient
 
@@ -39,6 +40,8 @@ logging.basicConfig(
     level=os.environ.get('LOG_LEVEL', 'INFO'),
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
+# The job's secret values never reach the console (pod logs) either.
+masking.install_console_masking()
 logger = logging.getLogger(__name__)
 
 # Configuration from environment variables
@@ -175,7 +178,8 @@ class StructuredLogger:
         if extra:
             log_entry.update(extra)
 
-        return json.dumps(log_entry)
+        # Masked before encoding: JSON escaping would hide a secret from the console filter.
+        return json.dumps(masking.mask_value(log_entry, masking.active()))
 
     def info(self, message, **extra):
         self.logger.info(self._format_log("INFO", message, extra))
@@ -1044,7 +1048,7 @@ class WorkflowRunner:
 
     def post_completion(self, job_id: str, result: dict, sleep=time.sleep) -> None:
         """Post job completion result to Bentra API."""
-        secrets = getattr(self, "_secret_values", ())
+        secrets = masking.active()
         payload = {
             "run_id": result["run_id"],
             "status": result["status"],
@@ -1081,7 +1085,7 @@ class WorkflowRunner:
         datasets_dir = None
         inputs_dir = None
         self._declared_inputs = []
-        self._secret_values = ()
+        masking.clear_active()
         log_publisher = None
         heartbeat = None
         # Use .get() for all job fields to avoid KeyError on malformed API responses
@@ -1224,6 +1228,8 @@ class WorkflowRunner:
                 self.post_completion(_job_id, result)
             except Exception as e:
                 logger.error(f"Failed to post completion: {e}")
+            finally:
+                masking.clear_active()
 
     # -- process_job helpers ---------------------------------------------------
 
@@ -1251,6 +1257,7 @@ class WorkflowRunner:
                 clone_token = self.vcs_credentials_client.fetch_token(
                     connector_id, job_id=str(job["job_id"])
                 )
+                masking.add_active([clone_token])
                 execution_logger.audit(
                     "vcs_credentials_fetch_success", connector_id=connector_id, auth_type=auth_type
                 )
@@ -1366,9 +1373,7 @@ class WorkflowRunner:
         except RuntimeError as e:
             _fail(result, f"Secret fetch failed: {e}")
             return False
-        self._secret_values = self.secrets_client.secret_values
-        if log_publisher is not None:
-            log_publisher.masks = self._secret_values
+        masking.add_active(self.secrets_client.secret_values)
 
         if self._declared_inputs:
             ok, error = job_datasets.download_inputs(
