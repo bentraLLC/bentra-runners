@@ -189,13 +189,14 @@ class DockerImageTests(unittest.TestCase):
             if line.startswith("COPY") and "worker.py" in line
         )
         copied = {tok for tok in copy_line.split() if tok.endswith(".py")}
-        tree = ast.parse((RUNNERS_DIR / "worker.py").read_text())
         imported = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported |= {alias.name.split(".")[0] for alias in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                imported.add(node.module.split(".")[0])
+        for module in copied:  # every copied module's imports, not just worker.py's
+            tree = ast.parse((RUNNERS_DIR / module).read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported |= {alias.name.split(".")[0] for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    imported.add(node.module.split(".")[0])
         local = {name for name in imported if (RUNNERS_DIR / f"{name}.py").exists()}
         self.assertEqual(sorted(f"{m}.py" for m in local - {Path(f).stem for f in copied}), [])
 

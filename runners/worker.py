@@ -25,6 +25,7 @@ from secrets_client import SecretsClient
 import datasets as job_datasets
 from step_plan import KIND_DEPENDENCY, KIND_OUTPUTS, KIND_WORKFLOW, SETUP_STEP_NAME, build_step_plan, first_workflow_index
 from control_plane_health import ConnectivityTracker
+from masking import mask, mask_steps
 from vcs_credentials_client import VCSCredentialsClient
 
 # Exit codes for ephemeral mode
@@ -621,7 +622,7 @@ class WorkflowExecutor:
             "name": step_name,
             "index": step_index,
             "status": "success",
-            "started_at": datetime.now().isoformat(),
+            "started_at": datetime.now(timezone.utc).isoformat(),
             "completed_at": None,
             "exit_code": 0,
             "stdout": "",
@@ -654,7 +655,7 @@ class WorkflowExecutor:
             )
 
         self._apply_failed_checks(step_result)
-        step_result["completed_at"] = datetime.now().isoformat()
+        step_result["completed_at"] = datetime.now(timezone.utc).isoformat()
         self._publish_event({
             "type": "step_end",
             "index": step_index,
@@ -890,7 +891,7 @@ def _step_start_event(index: int, name: str, kind: str) -> dict:
         "index": index,
         "name": name,
         "kind": kind,
-        "started_at": datetime.now().isoformat(),
+        "started_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -900,7 +901,7 @@ def _step_end_event(index: int, status: str, exit_code=None, tool_versions=None)
         "index": index,
         "status": status,
         "exit_code": exit_code,
-        "completed_at": datetime.now().isoformat(),
+        "completed_at": datetime.now(timezone.utc).isoformat(),
         "tool_versions": tool_versions or {},
     }
 
@@ -1030,11 +1031,12 @@ class WorkflowRunner:
 
     def post_completion(self, job_id: str, result: dict, sleep=time.sleep) -> None:
         """Post job completion result to Bentra API."""
+        secrets = getattr(self, "_secret_values", ())
         payload = {
             "run_id": result["run_id"],
             "status": result["status"],
-            "steps": result["steps"],
-            "error": result.get("error", ""),
+            "steps": mask_steps(result["steps"], secrets),
+            "error": mask(result.get("error", ""), secrets),
             "started_at": result["started_at"],
             "completed_at": result["completed_at"],
             "commit_sha": result.get("commit_sha", ""),
@@ -1066,6 +1068,7 @@ class WorkflowRunner:
         datasets_dir = None
         inputs_dir = None
         self._declared_inputs = []
+        self._secret_values = ()
         log_publisher = None
         heartbeat = None
         # Use .get() for all job fields to avoid KeyError on malformed API responses
@@ -1076,7 +1079,7 @@ class WorkflowRunner:
             "workflow_id": job.get("workflow_id"),
             "workflow_slug": job.get("workflow_slug"),
             "status": "failed",
-            "started_at": datetime.now().isoformat(),
+            "started_at": datetime.now(timezone.utc).isoformat(),
             "completed_at": None,
             "steps": [],
             "error": "",
@@ -1127,7 +1130,8 @@ class WorkflowRunner:
 
             executor = WorkflowExecutor(
                 workspace_dir,
-                job.get("form_data", {}),
+                # Job triggers send runtime_variables, requests send form_data; form wins.
+                {**(job.get("runtime_variables") or {}), **(job.get("form_data") or {})},
                 workflow_config=workflow,
                 timeout=job.get("metadata", {}).get("timeout_seconds", EXECUTION_TIMEOUT),
                 execution_id=result["execution_id"],
@@ -1157,7 +1161,7 @@ class WorkflowRunner:
                 if declarations and result["status"] == "success":
                     self._publish_datasets(job_id, datasets_dir, declarations, plan, log_publisher, result)
 
-            result["completed_at"] = datetime.now().isoformat()
+            result["completed_at"] = datetime.now(timezone.utc).isoformat()
             logger.info(f"Workflow execution completed with status: {result['status']}")
             if result["status"] == "success":
                 execution_logger.audit("workflow_success", total_steps=len(result["steps"]))
@@ -1173,7 +1177,7 @@ class WorkflowRunner:
             logger.exception("Unexpected error during workflow execution")
             result["error"] = f"Unexpected error: {str(e)}"
             result["status"] = "failed"
-            result["completed_at"] = datetime.now().isoformat()
+            result["completed_at"] = datetime.now(timezone.utc).isoformat()
 
         finally:
             if heartbeat is not None:
@@ -1181,7 +1185,7 @@ class WorkflowRunner:
 
             # Ensure completed_at is always set (early returns may skip it)
             if result.get("completed_at") is None:
-                result["completed_at"] = datetime.now().isoformat()
+                result["completed_at"] = datetime.now(timezone.utc).isoformat()
 
             # Track job outcome for ephemeral mode
             self.last_job_success = result["status"] == "success"
@@ -1307,7 +1311,7 @@ class WorkflowRunner:
         index = next(step["index"] for step in plan if step["kind"] == KIND_OUTPUTS)
         name = job_datasets.PUBLISH_STEP_NAME
         _publish_event(log_publisher, _step_start_event(index, name, KIND_OUTPUTS))
-        started = datetime.now().isoformat()
+        started = datetime.now(timezone.utc).isoformat()
         messages = []
 
         def log(message):
@@ -1324,7 +1328,7 @@ class WorkflowRunner:
             "stdout": "\n".join(messages),
             "stderr": error,
             "started_at": started,
-            "completed_at": datetime.now().isoformat(),
+            "completed_at": datetime.now(timezone.utc).isoformat(),
         })
         _publish_event(log_publisher, _step_end_event(index, "success" if ok else "failed"))
         if not ok:
@@ -1348,6 +1352,9 @@ class WorkflowRunner:
         except RuntimeError as e:
             _fail(result, f"Secret fetch failed: {e}")
             return False
+        self._secret_values = self.secrets_client.secret_values
+        if log_publisher is not None:
+            log_publisher.masks = self._secret_values
 
         if self._declared_inputs:
             ok, error = job_datasets.download_inputs(
@@ -1525,7 +1532,7 @@ def start_health_server(port=8080):
 
                 health_status = {
                     "status": "healthy",
-                    "timestamp": datetime.now().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                     "version": "2.0.0"
                 }
 
@@ -1541,7 +1548,7 @@ def start_health_server(port=8080):
 
                 ready_status = {
                     "status": "ready" if ready else "not_ready",
-                    "timestamp": datetime.now().isoformat()
+                    "timestamp": datetime.now(timezone.utc).isoformat()
                 }
 
                 self.wfile.write(json.dumps(ready_status).encode())

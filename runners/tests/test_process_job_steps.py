@@ -199,3 +199,35 @@ class LocalSourceTests(ProcessJobHarness):
                 self.assertEqual(posted["status"], "failed")
                 self.assertIn("unsafe", posted["error"].lower())
                 self.runner.clone_repository.assert_not_called()
+
+
+class InputsAndMaskingTests(ProcessJobHarness):
+    def run_job_capturing_executor(self, job):
+        with patch("worker.WorkflowExecutor", return_value=self.executor) as executor_cls, \
+                patch("worker.LOG_STREAMING_ENABLED", True), \
+                patch("worker.LogPublisher", MagicMock(return_value=self.publisher)), \
+                patch.object(self.runner.secrets_client, "fetch_run_secrets", self.secrets):
+            self.runner.process_job(job)
+        return executor_cls.call_args.args[1]
+
+    def test_job_runtime_variables_reach_the_executor(self):
+        job = {**_build_job(), "form_data": {}, "runtime_variables": {"SHOULD_FAIL": "true"}}
+        self.assertEqual(self.run_job_capturing_executor(job), {"SHOULD_FAIL": "true"})
+
+    def test_form_data_wins_over_runtime_variables(self):
+        job = {**_build_job(), "form_data": {"region": "eu"}, "runtime_variables": {"region": "us"}}
+        self.assertEqual(self.run_job_capturing_executor(job), {"region": "eu"})
+
+    def test_completion_masks_secret_values(self):
+        self.runner.secrets_client.secret_values = ("sk-live-123",)
+        self.executor.execute_step.return_value = _step_result(
+            "Init", "failed", stdout="key=sk-live-123"
+        )
+        del self.runner.post_completion  # the real one, posting through the session
+        sent = {}
+        self.runner._session = MagicMock(post=MagicMock(
+            side_effect=lambda url, json, timeout: sent.update(json) or MagicMock(status_code=200)
+        ))
+        self.run_job_capturing_executor(_build_job())
+        self.assertEqual(sent["steps"][-1]["stdout"], "key=***")
+        self.assertEqual(self.publisher.masks, ("sk-live-123",))

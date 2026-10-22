@@ -1,6 +1,7 @@
 import requests
 
 from http_retry import send_with_retry
+from masking import mask_values
 
 
 class SecretsClient:
@@ -16,6 +17,8 @@ class SecretsClient:
     def __init__(self, api_url: str, session: requests.Session):
         self._api_url = api_url.rstrip("/")
         self._session = session
+        # Mask strings for the secret values of the last fetch (masking.mask_values).
+        self.secret_values: tuple = ()
 
     def fetch_run_secrets(self, run_id: str) -> dict[str, str]:
         """Return `{ENV_KEY: value}` for the run. Keys are uppercased for env injection.
@@ -48,11 +51,15 @@ class SecretsClient:
             raise RuntimeError("Run secrets response missing 'variables' list")
 
         env: dict[str, str] = {}
+        secrets: list[str] = []
         for entry in variables:
             key = entry.get("key") if isinstance(entry, dict) else None
             if not isinstance(key, str) or not key:
                 raise RuntimeError("Run secrets response contained a variable without a key")
             env[key.upper()] = str(entry.get("value", ""))
+            if entry.get("is_secret"):
+                secrets.append(env[key.upper()])
+        self.secret_values = mask_values(secrets)
         return env
 
 
