@@ -7,7 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-10-22
+
+### Added
+- **Secret values are masked.** Values Bentra marks as secret are replaced with `***` in
+  streamed log lines and in the completion's `steps[]` and `error`. Values shorter than 4
+  characters aren't masked; each line of a multi-line secret is. Bentra masks again on
+  ingestion.
+- **Job runtime variables reach steps.** `runtime_variables` from a job trigger are now
+  exported like form values (env vars and `bento_inputs.json`); `form_data` wins on a clash.
+
 ### Fixed
+- **Setup calls retry.** The VCS token, secrets, `stream_start` and step-plan calls retry
+  connection errors and 5xx with backoff (1+2+4s, `SETUP_ATTEMPTS`), so one transient 500
+  no longer fails the run.
+- **Timestamps are UTC.** Step and run `started_at` / `completed_at` carry a UTC offset.
+- GitPython 3.1.60 (PYSEC-2024-4, PYSEC-2026-3984).
 - Runner startup/health reliability: `worker.py` (continuous mode) and `orchestrator.py`
   no longer retry control-plane poll failures forever with no terminal failure state. A
   new `control_plane_health.ConnectivityTracker` classifies each failure as fatal
@@ -19,6 +34,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   retries before giving up. Every non-2xx response now logs its response body, not just the
   status code. The Helm chart's `/ready` probe (previously hardcoded to always report ready)
   now reflects real connectivity state.
+
+### Removed
+- `runner.wsUrl` / `BENTRA_WS_URL` in the Helm chart: runners only long-poll over HTTPS.
 
 ## [0.9.1] - 2026-10-11
 
