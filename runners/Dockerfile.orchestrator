@@ -10,6 +10,6 @@ RUN pip install --no-cache-dir \
     docker==7.1.0
 
 WORKDIR /app
-COPY orchestrator.py .
+COPY orchestrator.py control_plane_health.py ./
 
 ENTRYPOINT ["python3", "/app/orchestrator.py"]
