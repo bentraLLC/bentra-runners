@@ -1,0 +1,9 @@
+# Image scan exceptions (publish.yml), each with its reason. Remove an entry once a fixed
+# release exists.
+
+# Copies vendored inside pip itself (pip/_vendor): the latest pip still ships these versions.
+# They only affect pip's own downloads when a workflow installs its requirements.txt.
+CVE-2025-47273
+CVE-2026-97687
+CVE-2026-97689
+GHSA-6v7p-g79w-8964

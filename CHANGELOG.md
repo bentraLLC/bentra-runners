@@ -7,6 +7,17 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- `requests` 2.33.0 and `GitPython` 3.2.1 (known CVEs in the previous pins); pip, setuptools
+  and wheel are upgraded in the image.
+- Published images are scanned with Trivy before push (fixable HIGH/CRITICAL fail the release;
+  the bundled Terraform/OpenTofu/kubectl binaries are reported, not blocking), carry an SBOM and
+  provenance, and are signed with keyless cosign.
+
+### Runner compatibility
+- Bento now refuses runners below its minimum version (426 Upgrade Required, with the minimum
+  and latest versions in the response) and marks older-than-latest runners as Outdated.
+
 ## [0.10.1] - 2026-10-22
 
 ### Fixed

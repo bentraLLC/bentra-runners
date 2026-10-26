@@ -12,6 +12,7 @@ concurrency:
 permissions:
   contents: write
   packages: write
+  id-token: write  # keyless cosign signing (GitHub OIDC)
 
 jobs:
   # Gate: all CI checks must pass before anything is published.
@@ -61,7 +62,45 @@ jobs:
             # edge — main branch only
             type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
 
+      # Scan before anything is pushed: a local amd64 build of the same Dockerfile.
+      - name: Build for scanning
+        uses: docker/build-push-action@v7
+        with:
+          context: runners/
+          platforms: linux/amd64
+          load: true
+          tags: runner:scan
+          build-args: |
+            RUNNER_VERSION=${{ steps.meta.outputs.version }}
+          cache-from: type=gha
+
+      # Pinned by commit: the action's tags were hijacked in March 2026.
+      - name: Scan image (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          version: v0.75.0
+          image-ref: runner:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          # Bundled IaC binaries (Terraform 1.5.5 is the last MPL release, the OpenTofu
+          # versions workflows pin, kubectl) are reported below, not blocking: updating them is
+          # a decision about which tool versions runners offer.
+          skip-dirs: /opt/tfenv,/opt/tofuenv
+          skip-files: /usr/local/bin/kubectl
+          exit-code: "1"
+
+      - name: Report bundled IaC tool findings (not blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          version: v0.75.0
+          image-ref: runner:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
       - name: Build and push
+        id: push
         uses: docker/build-push-action@v7
         with:
           context: runners/
@@ -71,8 +110,18 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             RUNNER_VERSION=${{ steps.meta.outputs.version }}
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
+      # Keyless: signed with this workflow's GitHub identity, recorded in Rekor.
+      # Verify: cosign verify ghcr.io/bentrallc/runner@<digest> \
+      #   --certificate-identity-regexp '^https://github.com/bentraLLC/bentra-runners/' \
+      #   --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Sign image
+        run: cosign sign --yes "ghcr.io/bentrallc/runner@${{ steps.push.outputs.digest }}"
 
   # Package and push the Helm chart as an OCI artifact to GHCR.
   # Runs only on version tag pushes (vX.Y.Z).

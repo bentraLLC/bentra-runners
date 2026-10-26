@@ -16,6 +16,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
+# Workflow steps pip-install their requirements.txt, so pip stays; keep it and its build
+# tooling current (the base image's setuptools/wheel carry known CVEs).
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel
 
 # Stage 2: Install kubectl
 FROM base AS kubectl
