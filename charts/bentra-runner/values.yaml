@@ -12,7 +12,7 @@ imagePullSecrets: []
 runner:
   # Required: RunnerToken from Bentra UI (format: rnr_...)
   token: ""
-  controlPlane: "https://app.bentra.io"
+  controlPlane: "https://app.bentralabs.com"
 
 nameOverride: ""
 fullnameOverride: ""

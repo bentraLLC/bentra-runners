@@ -68,7 +68,7 @@ docker logs -f bentra-orchestrator
 ```bash
 helm install bentra-runner oci://ghcr.io/bentrallc/charts/bentra-runner \
   --set runner.token=rnr_... \
-  --set runner.controlPlane=https://app.bentra.io \
+  --set runner.controlPlane=https://app.bentralabs.com \
   --set image.tag=0.1.0
 ```
 

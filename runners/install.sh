@@ -3,11 +3,11 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/bentraLLC/bentra-runners/v0.1.0/runners/install.sh \
-#     | sudo bash -s -- --token rnr_... --url https://app.bentra.io
+#     | sudo bash -s -- --token rnr_... --url https://app.bentralabs.com
 #
 # Flags:
 #   --token     rnr_...              Required. Runner pool token.
-#   --url       https://...          Optional. Control plane URL (default: https://app.bentra.io).
+#   --url       https://...          Optional. Control plane URL (default: https://app.bentralabs.com).
 #   --name      my-runner            Optional. Human-readable name (default: hostname).
 #   --labels    linux,prod           Optional. Comma-separated tags.
 #   --instance  runner-2             Optional. Instance slug for multi-runner on same VM.
@@ -31,7 +31,7 @@ BASE_LOG_DIR="/var/log/bentra-runner"
 RUNNER_FILES=(worker.py requirements.txt secrets_client.py vcs_credentials_client.py metrics.py checks.py log_publisher.py step_plan.py)
 
 TOKEN=""
-CONTROL_PLANE="https://app.bentra.io"
+CONTROL_PLANE="https://app.bentralabs.com"
 RUNNER_NAME="$(hostname -s 2>/dev/null || hostname)"
 RUNNER_LABELS=""
 INSTANCE_SLUG=""
@@ -269,7 +269,7 @@ write_systemd_unit() {
     cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=Bentra Runner (${INSTANCE_SLUG})
-Documentation=https://docs.bentra.io/runners
+Documentation=https://docs.bentralabs.com/runners
 After=network-online.target
 Wants=network-online.target
 
