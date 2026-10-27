@@ -7,6 +7,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-10-27
+
 ### Security
 - `requests` 2.33.0 and `GitPython` 3.2.1 (known CVEs in the previous pins); pip, setuptools
   and wheel are upgraded in the image.
