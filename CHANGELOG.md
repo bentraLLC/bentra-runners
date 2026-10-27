@@ -7,9 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.10.2] - 2026-10-27
+## [0.10.3] - 2026-10-27
+
+0.10.2 was tagged but never published (its image scan stopped on the msgpack finding below).
 
 ### Security
+- CVE-2026-114613 (msgpack 1.1.2, HIGH) is in `.trivyignore`: it is the copy vendored inside pip,
+  and the latest pip (26.2.2) still ships it. pip only uses it for its own local HTTP cache.
 - `requests` 2.33.0 and `GitPython` 3.2.1 (known CVEs in the previous pins); pip, setuptools
   and wheel are upgraded in the image.
 - Published images are scanned with Trivy before push (fixable HIGH/CRITICAL fail the release;
