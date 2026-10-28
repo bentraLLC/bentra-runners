@@ -2,4 +2,4 @@
 GitPython==3.2.1
 PyYAML==6.0.1
 requests==2.33.0
-prometheus_client==0.19.0
+prometheus_client==0.26.0
