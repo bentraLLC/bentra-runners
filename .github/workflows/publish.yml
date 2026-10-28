@@ -90,6 +90,27 @@ jobs:
           skip-files: /usr/local/bin/kubectl
           exit-code: "1"
 
+      # The orchestrator image isn't published (docker-compose / dev-docker.sh build it), but
+      # it runs customer jobs in Docker mode, so it gets the same gate.
+      - name: Build orchestrator for scanning
+        uses: docker/build-push-action@v7
+        with:
+          context: runners/
+          file: runners/Dockerfile.orchestrator
+          platforms: linux/amd64
+          load: true
+          tags: orchestrator:scan
+
+      - name: Scan orchestrator image (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          version: v0.75.0
+          image-ref: orchestrator:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: "1"
+
       - name: Report bundled IaC tool findings (not blocking)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:

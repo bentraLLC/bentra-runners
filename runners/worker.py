@@ -890,6 +890,22 @@ def _inject_clone_credentials(repo_url: str, token: str | None, vcs_type: str) -
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+def _clone_target_problem(repo_url: str, ref: str) -> str | None:
+    """Why repo_url/ref must not reach git, or None. Both come from the job payload, so a value
+    git could read as an option, a non-HTTP transport (ext::, file://) or an env reference is
+    refused before GitPython's own guards are relied on."""
+    parts = urlsplit(repo_url or "")
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        return "repository URL must be http(s)"
+    if any(c in repo_url for c in "$`\\") or any(c.isspace() for c in repo_url):
+        return "repository URL contains disallowed characters"
+    if not ref or ref.startswith("-"):
+        return "branch/tag must not be empty or start with '-'"
+    if any(c.isspace() or not c.isprintable() for c in ref):
+        return "branch/tag contains whitespace or control characters"
+    return None
+
+
 def _fail(result: dict, error: str) -> None:
     result["error"] = error
     result["status"] = "failed"
@@ -1000,6 +1016,13 @@ class WorkflowRunner:
         """Clone a repository with retry logic, authenticating per the connector's vcs_type."""
         max_retries = 3
         retry_delay = 2
+
+        problem = _clone_target_problem(repo_url, branch)
+        if problem:
+            logger.error("Refusing to clone: %s", problem)
+            if execution_logger:
+                execution_logger.audit("git_clone_rejected", reason=problem)
+            return False
 
         repo_url = _inject_clone_credentials(repo_url, token, vcs_type)
 

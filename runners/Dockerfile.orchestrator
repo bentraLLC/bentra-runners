@@ -5,8 +5,9 @@
 
 FROM python:3.11-slim
 
-RUN pip install --no-cache-dir \
-    requests==2.31.0 \
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir \
+    requests==2.33.0 \
     docker==7.1.0
 
 WORKDIR /app

@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-10-28
+
+### Security
+- The runner refuses to clone when the job's repository URL isn't http(s), or contains `$`,
+  backticks, backslashes or whitespace, or when the branch/tag is empty, starts with `-`, or
+  contains whitespace or control characters. It records a `git_clone_rejected` audit event.
+  This adds a second layer on top of GitPython's own option guards.
+- The Docker-mode orchestrator image moves to `requests` 2.33.0 (from 2.31.0, which had three
+  known advisories) and upgrades pip, setuptools and wheel. CI now builds it, and Publish
+  scans it with the same Trivy gate as the worker image.
+- Dependabot config for pip, the Dockerfiles and GitHub Actions. The 41 open GitPython and
+  requests alerts came from the repository's first commit (GitPython 3.1.40, requests 2.31.0).
+  The image has shipped GitPython 3.2.1 and requests 2.33.0 since 0.10.x.
+
 ## [0.10.3] - 2026-10-27
 
 0.10.2 was tagged but never published (its image scan stopped on the msgpack finding below).

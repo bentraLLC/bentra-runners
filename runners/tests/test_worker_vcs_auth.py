@@ -195,6 +195,48 @@ class WorkerVCSAuthTests(unittest.TestCase):
         self.assertEqual(cloned_url, "https://bitbucket.org/example/repo.git")
 
     @patch("worker.Repo.clone_from")
+    def test_clone_rejects_unsafe_branch_or_url(self, mock_clone_from):
+        runner = WorkflowRunner()
+        cases = [
+            ("https://github.com/example/repo.git", "--upload-pack=touch /tmp/pwned"),
+            ("https://github.com/example/repo.git", "main\n--template=/tmp"),
+            ("https://github.com/example/repo.git", "main branch"),
+            ("https://github.com/example/repo.git", ""),
+            ("ext::sh -c touch% /tmp/pwned", "main"),
+            ("file:///etc", "main"),
+            ("--upload-pack=touch /tmp/pwned", "main"),
+            ("https://$HOME@github.com/example/repo.git", "main"),
+        ]
+        for repo_url, branch in cases:
+            with self.subTest(repo_url=repo_url, branch=branch):
+                execution_logger = MagicMock()
+                with tempfile.TemporaryDirectory(prefix="runner-test-") as target_dir:
+                    success = runner.clone_repository(
+                        repo_url=repo_url,
+                        branch=branch,
+                        token="token-123",
+                        target_dir=target_dir,
+                        execution_logger=execution_logger,
+                    )
+
+                self.assertFalse(success)
+                self.assertEqual(execution_logger.audit.call_args.args[0], "git_clone_rejected")
+        mock_clone_from.assert_not_called()
+
+    @patch("worker.Repo.clone_from")
+    def test_clone_accepts_tag_and_nested_branch_names(self, mock_clone_from):
+        runner = WorkflowRunner()
+        for branch in ("v1.2.3", "feature/new-thing", "release_2026.10"):
+            with self.subTest(branch=branch):
+                with tempfile.TemporaryDirectory(prefix="runner-test-") as target_dir:
+                    self.assertTrue(runner.clone_repository(
+                        repo_url="http://gitea.local:3000/example/repo.git",
+                        branch=branch,
+                        token=None,
+                        target_dir=target_dir,
+                    ))
+
+    @patch("worker.Repo.clone_from")
     def test_clone_failure_audit_redacts_token(self, mock_clone_from):
         token = "super-secret-token"
         runner = WorkflowRunner()

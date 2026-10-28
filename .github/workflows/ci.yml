@@ -60,3 +60,11 @@ jobs:
           build-args: RUNNER_VERSION=ci-validate
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build orchestrator image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: runners/
+          file: runners/Dockerfile.orchestrator
+          platforms: linux/amd64
+          push: false
