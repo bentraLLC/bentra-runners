@@ -56,6 +56,22 @@ class VCSCredentialsClientTests(unittest.TestCase):
         client.fetch_token("connector-abc", job_id="job-1")
         self.assertEqual(session.get.call_args.kwargs["params"], {"job_id": "job-1"})
 
+    def test_repo_is_passed_for_scoped_tokens(self):
+        client, session = self._make_client()
+        session.get.return_value = self._make_ok_response({"ok": True, "token": "ghs_scoped"})
+        client.fetch_token("connector-abc", job_id="job-1", repo="acme/platform")
+        self.assertEqual(session.get.call_args.kwargs["params"], {"job_id": "job-1", "repo": "acme/platform"})
+
+    def test_refused_repo_surfaces_bentra_error(self):
+        client, session = self._make_client()
+        resp = MagicMock()
+        resp.status_code = 403
+        resp.json.return_value = {"ok": False, "error": "Repository evil/x is not owned by the connector's owner (acme)"}
+        resp.headers = {"content-type": "application/json"}
+        session.get.return_value = resp
+        with self.assertRaisesRegex(RuntimeError, "not owned"):
+            client.fetch_token("connector-abc", job_id="job-1", repo="evil/x")
+
     def test_upstream_failure_raises_clear_error(self):
         client, session = self._make_client()
         resp = MagicMock()

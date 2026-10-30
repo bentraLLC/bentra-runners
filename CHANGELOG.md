@@ -7,6 +7,30 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-10-30
+
+### Added
+- `github_workflow_dispatch` step: triggers a GitHub Actions workflow with the REST API, waits for
+  the run, and passes only when it concludes `success`. Keys: `repo`, `workflow`, `ref`, optional
+  `inputs` (`bentra.form_payload` for the whole form as one JSON input `bentra_form_payload`, or a
+  list of form field ids sent as same-name inputs), `wait` (default true) and `timeout_minutes`.
+  - Uses the workflow's own GitHub connector, with a token narrowed to the target repo.
+  - Reports a "GitHub run" check with the run link as soon as GitHub returns it, and a final
+    passed/failed check with the conclusion.
+  - A dispatch is retried only when the request never reached GitHub or was rate-limited; a read
+    timeout or 5xx fails the step instead of risking a duplicate run.
+  - On timeout the GitHub run is cancelled (best effort).
+  - Invalid steps fail the run at plan time, before any step executes.
+
+### Security
+- Password form fields (the job's `secret_fields`) are masked in logs and never sent to GitHub.
+- `step_check` messages and details are masked like log lines.
+
+### Runner compatibility
+- Needs a Bentra build with the `github_dispatch` step kind, `secret_fields` in the job payload
+  and `repo=` on the connector token endpoint. Older runners report a `github_workflow_dispatch`
+  step as skipped.
+
 ## [0.10.4] - 2026-10-28
 
 ### Security

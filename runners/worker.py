@@ -24,7 +24,14 @@ from checks import parse_check_line
 from log_publisher import LogPublisher  # noqa: F401  (re-exported; tests patch worker.LogPublisher)
 from secrets_client import SecretsClient
 import datasets as job_datasets
-from step_plan import KIND_DEPENDENCY, KIND_OUTPUTS, KIND_WORKFLOW, SETUP_STEP_NAME, build_step_plan, first_workflow_index
+from step_plan import (
+    KIND_DEPENDENCY, KIND_GITHUB_DISPATCH, KIND_OUTPUTS, KIND_WORKFLOW, SETUP_STEP_NAME,
+    build_step_plan, first_workflow_index,
+)
+from form_values import env_value
+import github_dispatch
+from github_client import GitHubClient, TokenProvider
+from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
 from control_plane_health import ConnectivityTracker
 import masking
 from masking import mask, mask_steps
@@ -520,17 +527,7 @@ class WorkflowExecutor:
 
         # Flatten form_data to UPPER_SNAKE_CASE env vars
         for key, value in self.form_data.items():
-            env_key = key.upper()
-            if isinstance(value, list):
-                # Multi-select / checkboxes → comma-joined string
-                env[env_key] = ','.join(str(v) for v in value)
-            elif isinstance(value, dict):
-                # Legacy format (pre-normalization) → extract true keys
-                env[env_key] = ','.join(k for k, v in value.items() if v is True)
-            elif isinstance(value, bool):
-                env[env_key] = 'true' if value else 'false'
-            else:
-                env[env_key] = str(value)
+            env[key.upper()] = env_value(value)
 
         # OpenBao secrets override form_data (higher priority)
         for key, value in self.openbao_secrets.items():
@@ -911,6 +908,17 @@ def _fail(result: dict, error: str) -> None:
     result["status"] = "failed"
 
 
+def _job_form_data(job: dict) -> dict:
+    """What steps see as inputs: job trigger runtime_variables, overridden by form_data."""
+    return {**(job.get("runtime_variables") or {}), **(job.get("form_data") or {})}
+
+
+def _password_values(job: dict) -> list:
+    """Values of the request's password fields, masked like secrets."""
+    form = job.get("form_data") or {}
+    return [str(form[field]) for field in job.get("secret_fields") or () if form.get(field)]
+
+
 def _dict_steps(steps):
     for step in steps:
         if isinstance(step, dict):
@@ -1167,6 +1175,7 @@ class WorkflowRunner:
                     attempt=1,
                 )
 
+            masking.add_active(_password_values(job))
             execution_logger.audit("workflow_received", attempt_number=1)
             _publish_event(log_publisher, _step_start_event(0, SETUP_STEP_NAME, "setup"))
 
@@ -1177,15 +1186,14 @@ class WorkflowRunner:
             if workflow_file_path is None:
                 return
 
-            loaded = self._load_and_plan(workspace_dir, workflow_file_path, log_publisher, result)
+            loaded = self._load_and_plan(workspace_dir, workflow_file_path, log_publisher, result, job=job)
             if loaded is None:
                 return
             workflow, plan, declarations = loaded
 
             executor = WorkflowExecutor(
                 workspace_dir,
-                # Job triggers send runtime_variables, requests send form_data; form wins.
-                {**(job.get("runtime_variables") or {}), **(job.get("form_data") or {})},
+                _job_form_data(job),
                 workflow_config=workflow,
                 timeout=job.get("metadata", {}).get("timeout_seconds", EXECUTION_TIMEOUT),
                 execution_id=result["execution_id"],
@@ -1211,7 +1219,7 @@ class WorkflowRunner:
                 result["status"] = "failed"
                 result["failed_step_index"] = _last_index(dependency_steps)
             else:
-                self._run_workflow_steps(executor, workflow["steps"], first_index, log_publisher, result)
+                self._run_workflow_steps(executor, workflow["steps"], first_index, log_publisher, result, job=job)
                 if declarations and result["status"] == "success":
                     self._publish_datasets(job_id, datasets_dir, declarations, plan, log_publisher, result)
 
@@ -1330,7 +1338,7 @@ class WorkflowRunner:
             or DEFAULT_WORKFLOW_FILE_PATH
         )
 
-    def _load_and_plan(self, workspace_dir, workflow_file_path, log_publisher, result):
+    def _load_and_plan(self, workspace_dir, workflow_file_path, log_publisher, result, job=None):
         """Parse the workflow YAML, build the step plan and submit it to Bentra.
         Returns (workflow, plan) or None on failure / veto."""
         workflow = self.load_workflow(workspace_dir, workflow_file_path)
@@ -1348,6 +1356,16 @@ class WorkflowRunner:
         inputs, inputs_error = job_datasets.declared_inputs(workflow)
         if error or inputs_error:
             _fail(result, f"Invalid workflow YAML format: {error or inputs_error}")
+            return None
+        job = job or {}
+        dispatch_error = github_dispatch.validate_steps(
+            [step for step in workflow["steps"] if isinstance(step, dict)],
+            _job_form_data(job),
+            job.get("secret_fields"),
+            has_connector=bool((job.get("vcs_connector") or {}).get("id")),
+        )
+        if dispatch_error:
+            _fail(result, f"Invalid workflow YAML format: {dispatch_error}")
             return None
         plan = build_step_plan(workflow, workspace_dir, publish_datasets=bool(declarations))
         if log_publisher is not None:
@@ -1425,7 +1443,7 @@ class WorkflowRunner:
         _publish_event(log_publisher, _step_end_event(0, "success", tool_versions=tool_setup_result))
         return True
 
-    def _run_workflow_steps(self, executor, steps, first_index, log_publisher, result):
+    def _run_workflow_steps(self, executor, steps, first_index, log_publisher, result, job=None):
         """Execute workflow.yml steps in order. Fail-fast unless a failed step
         declares continue_on_error; the run is still reported failed."""
         overall_timeout = executor.timeout
@@ -1441,6 +1459,23 @@ class WorkflowRunner:
                 return
 
             step_name = step.get("name") or "Unnamed step"
+            if github_dispatch.is_dispatch_step(step):
+                executed_steps_count += 1
+                remaining = overall_timeout - (time.time() - start_time)
+                step_result = self._execute_dispatch_step(step, index, job or {}, remaining, log_publisher)
+                result["steps"].append(step_result)
+                if step_result["status"] == "success":
+                    continue
+                failure = f"Step '{step_name}' {step_result['status']}"
+                if step_result.get("continue_on_error") and step_result["status"] != "timeout":
+                    logger.warning(f"{failure} (continue_on_error)")
+                    run_failed_by = run_failed_by or (failure, index)
+                    continue
+                result["error"] = failure
+                result["status"] = step_result["status"]
+                result["failed_step_index"] = index
+                return
+
             step_command = step.get("run", "")
             if not step_command:
                 logger.warning(f"Step '{step_name}' has no 'run' command, skipping")
@@ -1466,12 +1501,70 @@ class WorkflowRunner:
             return
 
         if executed_steps_count == 0:
-            _fail(result, "Workflow contains no executable steps with a 'run' command")
+            _fail(result, f"Workflow contains no executable steps (`run` or `{github_dispatch.STEP_KEY}`)")
         elif run_failed_by is not None:
             result["error"], result["failed_step_index"] = run_failed_by
             result["status"] = "failed"
         else:
             result["status"] = "success"
+
+    def _execute_dispatch_step(self, step, index, job, timeout_seconds, log_publisher):
+        """Trigger a GitHub Actions workflow and wait for it (validated at plan time)."""
+        name = step.get("name") or "Unnamed step"
+        config, _ = github_dispatch.parse_config(step)
+        lines, checks = [], []
+        started_at = datetime.now(timezone.utc).isoformat()
+        _publish_event(log_publisher, _step_start_event(index, name, KIND_GITHUB_DISPATCH))
+
+        def log(message, stream="stdout"):
+            lines.append(message)
+            logger.info(message)
+            if log_publisher is not None:
+                log_publisher.publish_line(name, stream, message, step_index=index)
+
+        def publish_check(status, message, details):
+            check = {"name": GITHUB_CHECK_NAME, "status": status, "message": message, "details": details}
+            checks.append(check)
+            _publish_event(log_publisher, {"type": "step_check", "index": index, "check": check})
+
+        connector_id = (job.get("vcs_connector") or {}).get("id")
+        tokens = TokenProvider(lambda: self.vcs_credentials_client.fetch_token(
+            connector_id, job_id=str(job.get("job_id", "")), repo=config.repo
+        ))
+        context = {
+            "run_id": job.get("run_id"),
+            "attempt_id": job.get("job_id"),
+            "workflow": job.get("workflow_slug"),
+        }
+        if config.timeout_minutes is not None:
+            timeout_seconds = min(timeout_seconds, config.timeout_minutes * 60)
+        try:
+            inputs = github_dispatch.build_inputs(config, _job_form_data(job), job.get("secret_fields"), context)
+            status, error = DispatchRun(
+                GitHubClient(tokens), config, inputs,
+                timeout_seconds=max(0, int(timeout_seconds)), log=log, publish_check=publish_check,
+            ).execute()
+        except Exception as e:  # token fetch, oversized inputs, unexpected responses
+            logger.exception(f"GitHub dispatch step '{name}' failed")
+            status, error = "failed", str(e)
+        if error:
+            log(error, stream="stderr")
+
+        step_result = {
+            "name": name,
+            "index": index,
+            "status": status,
+            "started_at": started_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "exit_code": None,
+            "stdout": "\n".join(lines),
+            "stderr": error or "",
+            "checks": checks,
+            "continue_on_error": bool(step.get("continue_on_error", False)),
+            "tool_versions": {},
+        }
+        _publish_event(log_publisher, _step_end_event(index, status))
+        return step_result
 
     @staticmethod
     def _close_log_stream(log_publisher, result):

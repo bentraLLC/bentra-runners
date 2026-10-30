@@ -233,3 +233,86 @@ class InputsAndMaskingTests(ProcessJobHarness):
         self.assertEqual(sent["steps"][-1]["stdout"], "key=***")
         # The job's values stop being masked once it is done.
         self.assertEqual(masking.active(), ())
+
+
+GITHUB_CONNECTOR = {"id": "conn-1", "vcs_type": "github", "auth_type": "github_app", "owner": "acme"}
+
+
+def _dispatch_step(**block):
+    return {"name": "Deploy", "github_workflow_dispatch": {
+        "repo": "acme/platform", "workflow": "deploy.yml", "ref": "main", **block}}
+
+
+class GitHubDispatchStepTests(ProcessJobHarness):
+    def setUp(self):
+        super().setUp()
+        self.runner.vcs_credentials_client.fetch_token = MagicMock(return_value="ghs_clone")
+        self.dispatch_job = {**_build_job(), "vcs_connector": GITHUB_CONNECTOR}
+
+    def test_dispatch_step_is_planned_and_routed(self):
+        self.workflow = {"steps": [{"name": "Init", "run": "echo hi"}, _dispatch_step()]}
+        with patch.object(self.runner, "_execute_dispatch_step",
+                          return_value=_step_result("Deploy")) as execute_dispatch:
+            result = self.run_job(self.dispatch_job)
+        plan = self.publisher.publish_plan.call_args.args[0]
+        self.assertEqual(plan[-1]["kind"], "github_dispatch")
+        self.assertEqual(result["status"], "success")
+        step, index, job, remaining, _publisher = execute_dispatch.call_args.args
+        self.assertEqual(index, plan[-1]["index"])
+        self.assertEqual(job["job_id"], "job-1")
+        self.assertLessEqual(remaining, 1800)
+        self.executor.execute_step.assert_called_once()
+
+    def test_dispatch_only_workflow_counts_as_executable(self):
+        self.workflow = {"steps": [_dispatch_step()]}
+        with patch.object(self.runner, "_execute_dispatch_step", return_value=_step_result("Deploy")):
+            self.assertEqual(self.run_job(self.dispatch_job)["status"], "success")
+
+    def test_failed_dispatch_stops_the_run(self):
+        self.workflow = {"steps": [_dispatch_step(), {"name": "Notify", "run": "echo"}]}
+        with patch.object(self.runner, "_execute_dispatch_step", return_value=_step_result("Deploy", "failed")):
+            result = self.run_job(self.dispatch_job)
+        self.assertEqual(result["status"], "failed")
+        self.executor.execute_step.assert_not_called()
+
+    def test_password_field_in_named_inputs_fails_at_plan_time(self):
+        self.workflow = {"steps": [_dispatch_step(inputs=["db_password"])]}
+        job = {**self.dispatch_job, "form_data": {"db_password": "hunter22"}, "secret_fields": ["db_password"]}
+        result = self.run_job(job)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("password fields are never sent", result["error"])
+        self.publisher.publish_plan.assert_not_called()
+
+    def test_workflow_without_connector_fails_at_plan_time(self):
+        self.workflow = {"steps": [_dispatch_step()]}
+        result = self.run_job(_build_job())
+        self.assertIn("GitHub connector", result["error"])
+        self.publisher.publish_plan.assert_not_called()
+
+    def test_end_to_end_with_github_mocked(self):
+        self.workflow = {"steps": [_dispatch_step(inputs="bentra.form_payload")]}
+        job = {**self.dispatch_job, "form_data": {"region": "eu", "db_password": "hunter22"},
+               "secret_fields": ["db_password"]}
+        github = MagicMock()
+        github.dispatch.return_value = MagicMock(run_id=42, html_url="https://github.com/acme/platform/actions/runs/42")
+        github.get_run.return_value = {"status": "completed", "conclusion": "success"}
+        with patch("worker.GitHubClient", return_value=github):
+            result = self.run_job(job)
+        self.assertEqual(result["status"], "success")
+        repo, workflow, ref, inputs = github.dispatch.call_args.args
+        self.assertEqual((repo, workflow, ref), ("acme/platform", "deploy.yml", "main"))
+        self.assertIn('"region":"eu"', inputs["bentra_form_payload"])
+        self.assertNotIn("hunter22", inputs["bentra_form_payload"])
+        checks = [e["check"] for e in self.events("step_check")]
+        self.assertEqual([c["status"] for c in checks], ["info", "passed"])
+        self.assertEqual(self.events("step_start")[-1]["kind"], "github_dispatch")
+        self.assertEqual(self.events("step_end")[-1]["status"], "success")
+
+
+class PasswordMaskingTests(ProcessJobHarness):
+    def test_password_field_values_are_masked(self):
+        job = {**_build_job(), "form_data": {"db_password": "hunter22"}, "secret_fields": ["db_password"]}
+        seen = []
+        self.executor.execute_step.side_effect = lambda *a, **k: seen.append(masking.active()) or _step_result("Init")
+        self.run_job(job)
+        self.assertIn("hunter22", seen[0])
