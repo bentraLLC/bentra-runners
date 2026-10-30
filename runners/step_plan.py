@@ -6,11 +6,14 @@ their manifests exist, then one entry per ``workflow.yml`` step.
 """
 from pathlib import Path
 
+import github_dispatch
+
 SETUP_STEP_NAME = "Set up job"
 KIND_SETUP = "setup"
 KIND_DEPENDENCY = "dependency"
 KIND_WORKFLOW = "workflow"
 KIND_OUTPUTS = "outputs"
+KIND_GITHUB_DISPATCH = "github_dispatch"
 PUBLISH_DATASETS_STEP_NAME = "Publish datasets"
 UNNAMED_STEP = "Unnamed step"
 
@@ -42,12 +45,13 @@ def build_step_plan(workflow: dict, workspace_dir: str, publish_datasets: bool =
     for step in workflow.get("steps") or []:
         if not isinstance(step, dict):
             continue
+        dispatch = github_dispatch.is_dispatch_step(step)
         plan.append(
             _planned(
                 len(plan),
                 step.get("name") or UNNAMED_STEP,
-                KIND_WORKFLOW,
-                command=step.get("run") or "",
+                KIND_GITHUB_DISPATCH if dispatch else KIND_WORKFLOW,
+                command=github_dispatch.describe(step) if dispatch else step.get("run") or "",
                 continue_on_error=step.get("continue_on_error", False),
             )
         )

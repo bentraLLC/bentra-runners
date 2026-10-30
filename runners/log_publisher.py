@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 import requests
 
 from http_retry import SETUP_ATTEMPTS, send_with_retry
-from masking import active, mask
+from masking import active, mask, mask_value
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,9 @@ class LogPublisher:
         """Enqueue a step lifecycle event; preserves ordering relative to lines."""
         if self._failed or self._closed:
             return
+        if payload.get("type") == "step_check":
+            # Check messages and details can carry user-influenced values.
+            payload = {**payload, "check": mask_value(payload.get("check"), active())}
         self._queue.put({"kind": "event", "payload": payload})
 
     def publish_plan(

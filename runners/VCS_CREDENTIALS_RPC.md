@@ -89,6 +89,14 @@ runner's org and pool, and that the connector is the one attached to that run's
 workflow; otherwise it returns 404. Unscoped requests are still accepted
 by Bentra for one release (logged as legacy) and will then be rejected.
 
+## Repository-scoped tokens (0.11.0+)
+
+`github_workflow_dispatch` steps add `&repo=<owner>/<name>`. Bentra returns 400
+for a malformed repo and 403 when its owner isn't the connector's `owner`. For
+GitHub App connectors it mints an uncached token limited to that repository with
+`actions: write` and `metadata: read`; PAT connectors get the same PAT. The
+runner re-fetches after a 401 and once a token is 30 minutes old.
+
 # Run Variables (Secrets) Fetch
 
 Variable collections and workflow variables follow the same model as

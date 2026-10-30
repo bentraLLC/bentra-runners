@@ -119,3 +119,21 @@ class PublishPlanTests(unittest.TestCase):
         ok, reason = publisher.publish_plan(self._plan())
         self.assertFalse(ok)
         self.assertIn("stream", reason)
+
+
+class CheckMaskingTests(unittest.TestCase):
+    def tearDown(self):
+        import masking
+        masking.clear_active()
+
+    def test_step_check_message_and_details_are_masked(self):
+        import masking
+        publisher = _make_publisher(MagicMock(return_value=_ok_response()))
+        masking.set_active(["sk-live-123"])
+        publisher.publish_event({"type": "step_check", "index": 1, "check": {
+            "name": "Leak", "status": "info", "message": "key sk-live-123",
+            "details": {"url": "https://x/sk-live-123", "n": 3},
+        }})
+        check = publisher._queue.get_nowait()["payload"]["check"]
+        self.assertEqual(check["message"], "key ***")
+        self.assertEqual(check["details"], {"url": "https://x/***", "n": 3})
