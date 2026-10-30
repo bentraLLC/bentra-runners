@@ -28,8 +28,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Runner compatibility
 - Needs a Bentra build with the `github_dispatch` step kind, `secret_fields` in the job payload
-  and `repo=` on the connector token endpoint. Older runners report a `github_workflow_dispatch`
-  step as skipped.
+  and `repo=` on the connector token endpoint. That Bento also rejects the step plan of an older
+  runner when a step has no `run` command, so a `github_workflow_dispatch` step fails the run
+  there instead of being skipped.
 
 ## [0.10.4] - 2026-10-28
 
