@@ -3,7 +3,7 @@
 # Executes infrastructure and deployment workflows in isolated containers
 
 # Stage 1: Base system dependencies
-FROM python:3.11-slim AS base
+FROM python:3.15-slim AS base
 
 # Install core system tools required for workflow execution
 RUN apt-get update && apt-get install -y --no-install-recommends \
