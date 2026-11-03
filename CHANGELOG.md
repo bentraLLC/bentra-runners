@@ -7,7 +7,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-10-30
+## [0.11.1] - 2026-11-03
+
+First published release of the 0.11 line. `v0.11.0` was tagged on the wrong commit and
+never published.
+
+## [0.11.0] - 2026-10-30 (not published)
 
 ### Added
 - `github_workflow_dispatch` step: triggers a GitHub Actions workflow with the REST API, waits for
