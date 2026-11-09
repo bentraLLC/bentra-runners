@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Bentra workflow runner infrastructure. Contains the worker runner, a Docker orchestrator for local development, Kubernetes manifests, and Helm chart. Workers clone GitHub repos, parse `.bento/WORKFLOW/workflow.yml`, and execute steps as bash subprocesses.
+Bentra workflow runner infrastructure. Contains the worker runner, a Docker orchestrator for local development, Kubernetes manifests, and Helm chart. Workers download the version Bentra published (a checksum-verified snapshot for repository workflows, inline files for Bentra-stored ones), parse its workflow.yml, and execute steps as bash subprocesses.
 
 ## Architecture
 
@@ -30,7 +30,8 @@ The worker polls `GET /api/v1/runner/jobs/next/` — returns HTTP 200 (job paylo
 - **`runners/Dockerfile`** - Worker image: Python 3.11-slim + kubectl + tfenv + tofuenv. Pre-installs Terraform 1.5.5, OpenTofu 1.6.0/1.7.0/latest. Runs as non-root (uid 1000)
 - **`runners/Dockerfile.orchestrator`** - Orchestrator image: python:3.11-slim + requests + docker SDK only (~150MB)
 - **`runners/secrets_client.py`** - Fetches resolved variables for the current run from the Bentra API (`/runs/<id>/secrets/`). Runners never contact OpenBao; Bentra resolves collections + workflow/process variables server-side and scopes them to a RUNNING run held by this pool
-- **`runners/vcs_credentials_client.py`** - Fetches VCS clone tokens from Bentra API, scoped to the current run via `?run_id=`
+- **`runners/snapshot_client.py`** - Downloads a repository version's snapshot (`/runs/<job>/snapshot/`), verifies size + sha256, extracts only regular files at safe paths
+- **`runners/vcs_credentials_client.py`** - Fetches a job-scoped provider token from Bentra (`?job_id=`), for `github_workflow_dispatch` steps
 - **`runners/deploy.sh`** - Build and deploy to Kubernetes. Supports `--kind NAME` for local Kind clusters
 - **`runners/install.sh`** - Install runner as systemd service on a Linux VM
 
@@ -94,7 +95,7 @@ All messages go to `POST /api/v1/runner/runs/<job_id>/logs/` with a `type` field
 | Order | `type` | Notes |
 |---|---|---|
 | 1 | `stream_start` | opens the log stream |
-| 2 | `step_start` index 0 "Set up job" | before credentials/clone/source/YAML/tools/secrets |
+| 2 | `step_start` index 0 "Set up job" | before snapshot/source/YAML/tools/secrets |
 | 3 | `steps_planned` `{steps:[{index,name,kind,command,continue_on_error}]}` | **sync**; response `{proceed: true}` or 4xx `{proceed: false, reason}` aborts the run |
 | 4 | `step_end` index 0 | success, or failed with the error published as a "Set up job" stderr line |
 | 5… | `step_start` → `log_batch` (lines carry `step_index`) → `step_check`* → `step_end` | per dependency/workflow step |

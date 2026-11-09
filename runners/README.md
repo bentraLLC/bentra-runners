@@ -13,7 +13,7 @@ Bentra API → Kubernetes KEDA ScaledJob → ephemeral worker pods (one per job)
 
 | File | Purpose |
 |------|---------|
-| `worker.py` | Main runner — clones repo, parses workflow YAML, executes steps |
+| `worker.py` | Main runner — prepares the published version, parses workflow YAML, executes steps |
 | `orchestrator.py` | Docker orchestrator — polls API, spawns worker containers |
 | `Dockerfile` | Worker image (Python 3.11, kubectl, tfenv, tofuenv) |
 | `Dockerfile.orchestrator` | Orchestrator image (Python 3.11-slim, requests, docker SDK) |

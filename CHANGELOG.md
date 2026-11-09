@@ -7,6 +7,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-09
+
+Needs a Bentra control plane with repository snapshots; Bentra requires 0.12.0 and answers
+older runners with 426.
+
+### Changed
+- Repository workflows no longer clone. Each job runs one published version: the runner asks
+  Bentra for the snapshot's download URL (`GET /api/v1/runner/runs/<job>/snapshot/`), refuses
+  more bytes than announced or a sha256 mismatch, and extracts the archive only if every entry
+  is a regular file or folder at a plain relative path. The runner token is sent only to Bentra's
+  own host. Bentra-stored workflows still get their files inline.
+- The completion no longer carries `commit_sha`; Bentra records the commit from the version.
+
+### Removed
+- Cloning and GitPython; the `repo` block of the job payload is gone.
+
+### Security
+- `load_workflow` refuses a workflow file path outside the workspace.
+
 ## [0.11.1] - 2026-11-03
 
 First published release of the 0.11 line. `v0.11.0` was tagged on the wrong commit and

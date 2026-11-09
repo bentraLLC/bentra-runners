@@ -10,6 +10,7 @@ if str(RUNNERS_DIR) not in sys.path:
 
 from test_worker_workflow_path import _build_job, _mock_executor  # noqa: E402
 import masking  # noqa: E402
+from snapshot_client import SnapshotError  # noqa: E402
 from worker import WorkflowRunner  # noqa: E402
 
 
@@ -28,7 +29,7 @@ class ProcessJobHarness(unittest.TestCase):
         self.executor = _mock_executor()
         self.runner = WorkflowRunner()
         self.runner.post_completion = MagicMock()
-        self.runner.clone_repository = MagicMock(return_value=True)
+        self.runner.snapshot_client.fetch = MagicMock()
         self.workflow = {"steps": [{"name": "Init", "run": "echo hi"}]}
         self.runner.load_workflow = MagicMock(side_effect=lambda *_a: self.workflow)
         self.secrets = MagicMock(return_value={})
@@ -49,9 +50,9 @@ class ProcessJobHarness(unittest.TestCase):
 
 
 class SetupStepAndPlanTests(ProcessJobHarness):
-    def test_setup_step_starts_before_clone_and_ends_after_secrets(self):
+    def test_setup_step_starts_before_snapshot_and_ends_after_secrets(self):
         order = []
-        self.runner.clone_repository.side_effect = lambda *a, **k: order.append("clone") or True
+        self.runner.snapshot_client.fetch.side_effect = lambda *a, **k: order.append("snapshot")
         self.secrets.side_effect = lambda *a, **k: order.append("secrets") or {}
         self.publisher.publish_event.side_effect = (
             lambda p: order.append(f"{p['type']}:{p['index']}")
@@ -61,7 +62,7 @@ class SetupStepAndPlanTests(ProcessJobHarness):
 
         self.run_job()
 
-        self.assertEqual(order[:2], ["step_start:0", "clone"])
+        self.assertEqual(order[:2], ["step_start:0", "snapshot"])
         self.assertEqual(order.index("plan"), 2)
         self.assertLess(order.index("secrets"), order.index("step_end:0"))
         self.assertLess(order.index("step_end:0"), order.index("deps"))
@@ -96,8 +97,8 @@ class SetupStepAndPlanTests(ProcessJobHarness):
         (end,) = self.events("step_end")
         self.assertEqual((end["index"], end["status"]), (0, "failed"))
 
-    def test_clone_failure_ends_setup_step_failed_and_tags_error_line(self):
-        self.runner.clone_repository.return_value = False
+    def test_snapshot_failure_ends_setup_step_failed_and_tags_error_line(self):
+        self.runner.snapshot_client.fetch.side_effect = SnapshotError("checksum mismatch")
         posted = self.run_job()
 
         self.assertEqual(posted["status"], "failed")
@@ -164,16 +165,14 @@ class StepLoopTests(ProcessJobHarness):
 class LocalSourceTests(ProcessJobHarness):
     def _local_job(self, files):
         job = _build_job()
-        job["repo"] = {"url": "", "branch": "", "tag": ""}
         job["source"] = {
             "workflow_file_path": ".bento/workflow/workflow.yml",
-            "form_file_path": None,
             "version_number": 3,
             "files": files,
         }
         return job
 
-    def test_files_are_written_and_clone_is_skipped(self):
+    def test_files_are_written_and_no_snapshot_is_fetched(self):
         seen = {}
 
         def fake_load(workspace_dir, path):
@@ -187,7 +186,7 @@ class LocalSourceTests(ProcessJobHarness):
             {"path": "scripts/run.sh", "content": "echo"},
         ]))
 
-        self.runner.clone_repository.assert_not_called()
+        self.runner.snapshot_client.fetch.assert_not_called()
         self.assertEqual(seen["path"], ".bento/workflow/workflow.yml")
         self.assertEqual(seen["content"], "steps: []\n")
         self.assertEqual(posted["status"], "success")
@@ -199,7 +198,7 @@ class LocalSourceTests(ProcessJobHarness):
                 posted = self.run_job(self._local_job([{"path": bad, "content": "x"}]))
                 self.assertEqual(posted["status"], "failed")
                 self.assertIn("unsafe", posted["error"].lower())
-                self.runner.clone_repository.assert_not_called()
+                self.runner.snapshot_client.fetch.assert_not_called()
 
 
 class InputsAndMaskingTests(ProcessJobHarness):

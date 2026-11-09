@@ -10,7 +10,8 @@ if str(RUNNERS_DIR) not in sys.path:
 from worker import DEFAULT_WORKFLOW_FILE_PATH, WorkflowRunner
 
 
-def _build_job(repo_extra=None, top_level_extra=None):
+def _build_job(source_extra=None, top_level_extra=None):
+    """A repository-workflow job: its version is a snapshot the runner downloads."""
     job = {
         "job_id": "job-1",
         "organization_id": "org-1",
@@ -21,16 +22,14 @@ def _build_job(repo_extra=None, top_level_extra=None):
         "workflow_type": "request",
         "runner_pool_id": None,
         "queued_at": "2026-01-01T00:00:00Z",
-        "repo": {
-            "url": "https://github.com/example/repo.git",
-            "tracking_mode": "branch",
-            "branch": "main",
-            "tag": "",
-            **(repo_extra or {}),
-        },
         "vcs_connector": None,
-        "source": None,
-        "openbao": {"mount_point": "bento", "variable_collection_ids": [], "variables": []},
+        "source": {
+            "version_number": 3,
+            "workflow_file_path": ".bento/workflow/workflow.yml",
+            "commit_sha": "a" * 40,
+            "snapshot": {"sha256": "b" * 64, "size": 100},
+            **(source_extra or {}),
+        },
         "form_data": {},
         "runtime_variables": {},
         **(top_level_extra or {}),
@@ -59,7 +58,7 @@ def _mock_executor():
 def _run(job, load_workflow_return, log_streaming=False, log_publisher_cls=None):
     runner = WorkflowRunner()
     runner.post_completion = MagicMock()
-    runner.clone_repository = MagicMock(return_value=True)
+    runner.snapshot_client.fetch = MagicMock()
     runner.load_workflow = MagicMock(return_value=load_workflow_return)
 
     patches = [
@@ -82,38 +81,42 @@ class WorkflowFilePathResolutionTests(unittest.TestCase):
     def test_default_path_is_lowercase_canonical(self):
         self.assertEqual(DEFAULT_WORKFLOW_FILE_PATH, ".bento/workflow/workflow.yml")
 
-    def test_uses_repo_workflow_file_path_from_payload(self):
-        job = _build_job(repo_extra={"workflow_file_path": "custom/dir/wf.yml"})
+    def test_uses_the_versions_workflow_file_path(self):
+        job = _build_job(source_extra={"workflow_file_path": "custom/dir/wf.yml"})
         runner = _run(job, {"steps": [{"name": "Init", "run": "echo hi"}]})
 
         runner.load_workflow.assert_called_once()
         self.assertEqual(runner.load_workflow.call_args.args[1], "custom/dir/wf.yml")
+        runner.snapshot_client.fetch.assert_called_once()
+        self.assertEqual(runner.snapshot_client.fetch.call_args.args[:3], ("job-1", "b" * 64, 100))
 
-    def test_falls_back_to_legacy_top_level_key(self):
-        job = _build_job(top_level_extra={"workflow_file_path": "legacy/wf.yml"})
-        runner = _run(job, {"steps": [{"name": "Init", "run": "echo hi"}]})
-
-        self.assertEqual(runner.load_workflow.call_args.args[1], "legacy/wf.yml")
-
-    def test_falls_back_to_canonical_default_when_absent(self):
-        job = _build_job()
-        runner = _run(job, {"steps": [{"name": "Init", "run": "echo hi"}]})
-
-        self.assertEqual(runner.load_workflow.call_args.args[1], DEFAULT_WORKFLOW_FILE_PATH)
-
-    def test_empty_repo_path_falls_back_to_default(self):
-        job = _build_job(repo_extra={"workflow_file_path": ""})
+    def test_empty_path_falls_back_to_default(self):
+        job = _build_job(source_extra={"workflow_file_path": ""})
         runner = _run(job, {"steps": [{"name": "Init", "run": "echo hi"}]})
 
         self.assertEqual(runner.load_workflow.call_args.args[1], DEFAULT_WORKFLOW_FILE_PATH)
 
     def test_missing_workflow_error_names_the_path(self):
-        job = _build_job(repo_extra={"workflow_file_path": "nope/wf.yml"})
+        job = _build_job(source_extra={"workflow_file_path": "nope/wf.yml"})
         runner = _run(job, None)
 
         posted = runner.post_completion.call_args.args[1]
         self.assertEqual(posted["status"], "failed")
         self.assertIn("nope/wf.yml", posted["error"])
+
+    def test_inline_files_skip_the_download(self):
+        job = _build_job(top_level_extra={"source": {"files": [], "version_number": 1}})
+        runner = _run(job, {"steps": [{"name": "Init", "run": "echo hi"}]})
+
+        runner.snapshot_client.fetch.assert_not_called()
+        self.assertEqual(runner.load_workflow.call_args.args[1], DEFAULT_WORKFLOW_FILE_PATH)
+
+    def test_job_without_a_version_fails(self):
+        runner = _run(_build_job(top_level_extra={"source": None}), None)
+
+        posted = runner.post_completion.call_args.args[1]
+        self.assertEqual(posted["status"], "failed")
+        self.assertIn("no workflow version", posted["error"])
 
 
 def _mock_publisher():
@@ -127,7 +130,7 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
         publisher = _mock_publisher()
         publisher_cls = MagicMock(return_value=publisher)
 
-        job = _build_job(repo_extra={"workflow_file_path": "nope/wf.yml"})
+        job = _build_job(source_extra={"workflow_file_path": "nope/wf.yml"})
         _run(job, None, log_streaming=True, log_publisher_cls=publisher_cls)
 
         publisher.publish_line.assert_called_once()
@@ -142,7 +145,7 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
 
         runner = WorkflowRunner()
         runner.post_completion = MagicMock()
-        runner.clone_repository = MagicMock(return_value=True)
+        runner.snapshot_client.fetch = MagicMock()
         runner.load_workflow = MagicMock(
             return_value={"steps": [{"name": "Init", "run": "echo hi"}]}
         )
@@ -178,7 +181,7 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
 
         runner = WorkflowRunner()
         runner.post_completion = MagicMock()
-        runner.clone_repository = MagicMock(return_value=True)
+        runner.snapshot_client.fetch = MagicMock()
         runner.load_workflow = MagicMock(
             return_value={"steps": [{"name": "Boom", "run": "exit 1"}]}
         )

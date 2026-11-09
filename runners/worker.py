@@ -14,8 +14,6 @@ import uuid
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
-from git import Repo
 import yaml
 
 import requests
@@ -35,6 +33,7 @@ from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
 from control_plane_health import ConnectivityTracker
 import masking
 from masking import mask, mask_steps
+from snapshot_client import SnapshotClient, SnapshotError
 from vcs_credentials_client import VCSCredentialsClient
 
 # Exit codes for ephemeral mode
@@ -64,7 +63,7 @@ COMPLETION_ATTEMPTS = 5  # backoff 2+4+8+16s: rides out a Bentra deploy or reloa
 # Log streaming configuration
 LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() == 'true'
 
-# Canonical workflow definition path inside a cloned repo (must match the Bento control plane).
+# Canonical workflow definition path in a Bentra-stored version (must match the control plane).
 DEFAULT_WORKFLOW_FILE_PATH = ".bento/workflow/workflow.yml"
 
 # Every step runs under a strict shell: any failing command (including inside a
@@ -857,52 +856,6 @@ class WorkflowExecutor:
         return results
 
 
-# Maps VCS connector type -> function building the HTTPS "userinfo" (user:pass)
-# portion of a clone URL for that provider. New connector types register here.
-_CLONE_USERINFO_BUILDERS = {
-    "github": lambda token: f"x-access-token:{token}",
-    "gitlab": lambda token: f"oauth2:{token}",
-}
-
-
-def _inject_clone_credentials(repo_url: str, token: str | None, vcs_type: str) -> str:
-    """Return repo_url with HTTP Basic auth credentials injected for the given
-    connector type. Unregistered vcs_types are left unmodified (unauthenticated
-    clone) rather than guessing an auth scheme."""
-    if not token:
-        return repo_url
-
-    builder = _CLONE_USERINFO_BUILDERS.get(vcs_type)
-    if builder is None:
-        return repo_url
-
-    parts = urlsplit(repo_url)
-    if not parts.scheme.startswith("http"):
-        return repo_url
-
-    netloc = f"{builder(token)}@{parts.hostname}"
-    if parts.port:
-        netloc = f"{netloc}:{parts.port}"
-
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-
-
-def _clone_target_problem(repo_url: str, ref: str) -> str | None:
-    """Why repo_url/ref must not reach git, or None. Both come from the job payload, so a value
-    git could read as an option, a non-HTTP transport (ext::, file://) or an env reference is
-    refused before GitPython's own guards are relied on."""
-    parts = urlsplit(repo_url or "")
-    if parts.scheme not in ("https", "http") or not parts.hostname:
-        return "repository URL must be http(s)"
-    if any(c in repo_url for c in "$`\\") or any(c.isspace() for c in repo_url):
-        return "repository URL contains disallowed characters"
-    if not ref or ref.startswith("-"):
-        return "branch/tag must not be empty or start with '-'"
-    if any(c.isspace() or not c.isprintable() for c in ref):
-        return "branch/tag contains whitespace or control characters"
-    return None
-
-
 def _fail(result: dict, error: str) -> None:
     result["error"] = error
     result["status"] = "failed"
@@ -976,13 +929,6 @@ def _write_source_files(workspace_dir: str, files: list) -> str | None:
     return None
 
 
-def _clone_ref(repo: dict) -> str:
-    """Tag-tracking workflows run the pinned tag; everything else runs the branch head."""
-    if repo.get("tracking_mode") == "tag" and repo.get("tag"):
-        return repo["tag"]
-    return repo["branch"]
-
-
 class WorkflowRunner:
     """Main workflow runner that processes jobs from Bentra API"""
 
@@ -1003,6 +949,7 @@ class WorkflowRunner:
             session=self._session,
         )
         self.secrets_client = SecretsClient(api_url=BENTRA_API_URL, session=self._session)
+        self.snapshot_client = SnapshotClient(api_url=BENTRA_API_URL, session=self._session)
 
     @staticmethod
     def _sanitize_secret(value, secret):
@@ -1010,74 +957,14 @@ class WorkflowRunner:
             return value
         return str(value).replace(secret, "***")
 
-    @staticmethod
-    def head_commit_sha(repo_dir) -> str:
-        """SHA of the checked-out commit, so Bentra can attribute the run to the exact code;
-        "" when it cannot be read (never fails the job)."""
-        try:
-            return Repo(repo_dir).head.commit.hexsha
-        except Exception as e:
-            logger.warning("Could not read HEAD commit in %s: %s", repo_dir, e)
-            return ""
-
-    def clone_repository(self, repo_url, branch, token, target_dir, vcs_type="github", execution_logger=None):
-        """Clone a repository with retry logic, authenticating per the connector's vcs_type."""
-        max_retries = 3
-        retry_delay = 2
-
-        problem = _clone_target_problem(repo_url, branch)
-        if problem:
-            logger.error("Refusing to clone: %s", problem)
-            if execution_logger:
-                execution_logger.audit("git_clone_rejected", reason=problem)
-            return False
-
-        repo_url = _inject_clone_credentials(repo_url, token, vcs_type)
-
-        clone_start_time = time.time()
-
-        sanitized_repo_url = self._sanitize_secret(repo_url, token)
-        if execution_logger:
-            execution_logger.audit("git_clone_start", repo_url=sanitized_repo_url, branch=branch)
-
-        for attempt in range(max_retries):
-            try:
-                logger.info(f"Cloning repository {sanitized_repo_url} (attempt {attempt + 1}/{max_retries})")
-                Repo.clone_from(repo_url, target_dir, branch=branch, depth=1)
-                logger.info("Repository cloned successfully")
-
-                clone_duration = time.time() - clone_start_time
-
-                if execution_logger:
-                    execution_logger.audit("git_clone_success", duration_seconds=clone_duration)
-
-                return True
-            except Exception as e:
-                logger.error(
-                    "Failed to clone repository (attempt %s): %s",
-                    attempt + 1,
-                    self._sanitize_secret(e, token),
-                )
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay * (2 ** attempt))  # Exponential backoff
-                else:
-                    clone_duration = time.time() - clone_start_time
-
-                    if execution_logger:
-                        execution_logger.audit(
-                            "git_clone_failed",
-                            error=self._sanitize_secret(e, token),
-                            duration_seconds=clone_duration
-                        )
-
-                    return False
-
-        return False
-
     def load_workflow(self, workspace_dir, workflow_file_path):
         """Load and parse workflow YAML file"""
         try:
-            workflow_path = Path(workspace_dir) / workflow_file_path
+            root = Path(workspace_dir).resolve()
+            workflow_path = (root / workflow_file_path).resolve()
+            if root not in workflow_path.parents:
+                logger.error(f"Workflow file path escapes the workspace: {workflow_file_path}")
+                return None
             if not workflow_path.exists():
                 logger.error(f"Workflow file not found: {workflow_file_path}")
                 return None
@@ -1101,7 +988,6 @@ class WorkflowRunner:
             "error": mask(result.get("error", ""), secrets),
             "started_at": result["started_at"],
             "completed_at": result["completed_at"],
-            "commit_sha": result.get("commit_sha", ""),
             "runner_version": __version__,
         }
         url = f"{BENTRA_API_URL}/api/v1/runner/runs/{job_id}/complete/"
@@ -1279,64 +1165,33 @@ class WorkflowRunner:
     # -- process_job helpers ---------------------------------------------------
 
     def _prepare_workspace(self, job, workspace_dir, execution_logger, result):
-        """Populate the workspace from the job's source (Bento-managed files) or
-        by cloning its VCS repo. Returns the workflow file path, or None on failure
-        (with result["error"] set)."""
+        """Populate the workspace with the version the attempt runs: inline files for a
+        Bentra-stored version, a verified snapshot archive for a repository version.
+        Returns the workflow file path, or None on failure (with result["error"] set)."""
         source = job.get("source")
-        if source:
+        if not source:
+            _fail(result, "The job has no workflow version to run")
+            return None
+        snapshot = source.get("snapshot")
+        if snapshot:
+            try:
+                self.snapshot_client.fetch(
+                    str(job["job_id"]), snapshot["sha256"], snapshot["size"], workspace_dir
+                )
+            except (SnapshotError, KeyError, TypeError) as e:
+                _fail(result, f"Could not fetch the workflow snapshot: {e}")
+                return None
+            execution_logger.audit(
+                "snapshot_fetched",
+                version=source.get("version_number"),
+                commit_sha=source.get("commit_sha", ""),
+            )
+        else:
             error = _write_source_files(workspace_dir, source.get("files") or [])
             if error:
                 _fail(result, error)
                 return None
-            return source.get("workflow_file_path") or DEFAULT_WORKFLOW_FILE_PATH
-
-        clone_token = None
-        vcs_connector = job.get("vcs_connector")
-        if vcs_connector:
-            connector_id = vcs_connector.get("id")
-            auth_type = vcs_connector.get("auth_type")
-            execution_logger.audit(
-                "vcs_credentials_fetch_start", connector_id=connector_id, auth_type=auth_type
-            )
-            try:
-                clone_token = self.vcs_credentials_client.fetch_token(
-                    connector_id, job_id=str(job["job_id"])
-                )
-                masking.add_active([clone_token])
-                execution_logger.audit(
-                    "vcs_credentials_fetch_success", connector_id=connector_id, auth_type=auth_type
-                )
-            except Exception as e:
-                execution_logger.audit(
-                    "vcs_credentials_fetch_failed",
-                    connector_id=connector_id, auth_type=auth_type, error=str(e),
-                )
-                _fail(result, (
-                    "Failed to fetch VCS credentials "
-                    f"(connector_id={connector_id}, auth_type={auth_type}): {e}"
-                ))
-                return None
-
-        vcs_type = vcs_connector.get("vcs_type", "github") if vcs_connector else "github"
-        clone_success = self.clone_repository(
-            job["repo"]["url"],
-            _clone_ref(job["repo"]),
-            clone_token,
-            workspace_dir,
-            vcs_type=vcs_type,
-            execution_logger=execution_logger
-        )
-        if not clone_success:
-            _fail(result, "Failed to clone repository after 3 attempts")
-            return None
-        result["commit_sha"] = self.head_commit_sha(workspace_dir)
-
-        # Bento sends the path under `repo`; older control planes sent it at the top level.
-        return (
-            (job.get("repo") or {}).get("workflow_file_path")
-            or job.get("workflow_file_path")
-            or DEFAULT_WORKFLOW_FILE_PATH
-        )
+        return source.get("workflow_file_path") or DEFAULT_WORKFLOW_FILE_PATH
 
     def _load_and_plan(self, workspace_dir, workflow_file_path, log_publisher, result, job=None):
         """Parse the workflow YAML, build the step plan and submit it to Bentra.

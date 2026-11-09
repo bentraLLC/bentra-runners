@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-`bentra-runners` builds and ships the Bentra workflow runner: a worker that clones a GitHub repo, parses `.bento/WORKFLOW/workflow.yml`, and executes its steps as bash subprocesses, reporting status/logs back to the Bentra control plane. The runner is distributed as a Docker image plus a Helm chart, and can be deployed either as ephemeral Kubernetes pods (KEDA `ScaledJob`, production) or as Docker containers spawned by a local orchestrator (dev).
+`bentra-runners` builds and ships the Bentra workflow runner: a worker that downloads the workflow version Bentra published (a verified repository snapshot, or inline files), parses its workflow.yml, and executes its steps as bash subprocesses, reporting status/logs back to the Bentra control plane. The runner is distributed as a Docker image plus a Helm chart, and can be deployed either as ephemeral Kubernetes pods (KEDA `ScaledJob`, production) or as Docker containers spawned by a local orchestrator (dev).
 
 All runner/orchestrator source lives under `runners/`, which has its own more detailed `runners/CLAUDE.md` — read that before touching `worker.py`, `orchestrator.py`, or the Kubernetes manifests. This file covers the repo as a whole: layout, release flow, and top-level dev commands.
 
@@ -13,7 +13,7 @@ All runner/orchestrator source lives under `runners/`, which has its own more de
 ```
 bentra-runners/
 ├── runners/                    # Worker + orchestrator source (see runners/CLAUDE.md)
-│   ├── worker.py                 Main runner: polls jobs, clones repo, executes workflow steps
+│   ├── worker.py                 Main runner: polls jobs, prepares the version (snapshot or files), executes workflow steps
 │   ├── orchestrator.py           Docker orchestrator: spawns ephemeral worker containers
 │   ├── Dockerfile                Worker image (Python 3.11-slim + kubectl + tfenv/tofuenv)
 │   ├── Dockerfile.orchestrator   Orchestrator image (lightweight, no IaC tooling)
