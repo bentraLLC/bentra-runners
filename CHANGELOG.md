@@ -7,10 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-09
+
+Needs a Bentra control plane with working directories; Bentra requires 0.13.0 and answers
+older runners with 426.
+
+### Changed
+- Steps start in the version's working directory (`source.working_directory` in the job
+  payload) instead of the workspace root. A repository snapshot holds the whole repository, so
+  a step reaches other folders with relative paths (`../tools/build.sh`). `bento.env`,
+  `bento_inputs.json`, the variables file and the `requirements.txt` / `package.json` install
+  are all in the working directory too.
+- The workflow file is the one Bentra found in the working directory (`workflow.yml`,
+  `workflow.yaml`, `WORKFLOW.yml` or `WORKFLOW.yaml`), still sent as `workflow_file_path`.
+  Without one the runner reads `workflow.yml`; `.bento/workflow/workflow.yml` is gone.
+- A job whose working directory is missing from its files, or resolves outside the workspace,
+  fails before any step runs.
+
 ## [0.12.0] - 2026-11-09
 
-Needs a Bentra control plane with repository snapshots; Bentra requires 0.12.0 and answers
-older runners with 426.
+Never published on its own: these changes ship in 0.13.0.
 
 ### Changed
 - Repository workflows no longer clone. Each job runs one published version: the runner asks

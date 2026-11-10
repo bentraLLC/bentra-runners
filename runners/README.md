@@ -92,7 +92,9 @@ Worker env vars:
 
 ## Workflow YAML format
 
-Place `.bento/WORKFLOW/workflow.yml` in your GitHub repository:
+Put `workflow.yml` (or `workflow.yaml`) in the workflow's working directory: the folder set on
+the workflow in Bentra, or the repository root. Steps start in that folder and the whole
+repository is checked out around it, so `../tools/build.sh` works:
 
 ```yaml
 name: "My Workflow"

@@ -33,7 +33,7 @@ def make_archive(entries):
 
 
 GOOD = make_archive([
-    (".bento/workflow/workflow.yml", b"steps: []\n", tarfile.REGTYPE, 0o644),
+    ("inventory/workflow.yml", b"steps: []\n", tarfile.REGTYPE, 0o644),
     ("scripts/run.sh", b"echo hi\n", tarfile.REGTYPE, 0o755),
 ])
 
@@ -64,7 +64,7 @@ class FetchTests(unittest.TestCase):
     def test_extracts_a_verified_snapshot_keeping_paths_and_exec_bits(self):
         self.fetch()
 
-        self.assertEqual(Path(self.dest, ".bento/workflow/workflow.yml").read_text(), "steps: []\n")
+        self.assertEqual(Path(self.dest, "inventory/workflow.yml").read_text(), "steps: []\n")
         self.assertTrue(os.access(Path(self.dest, "scripts/run.sh"), os.X_OK))
         self.assertEqual(self.session.get.call_args_list[0].args[0],
                          f"{API}/api/v1/runner/runs/job-1/snapshot/")

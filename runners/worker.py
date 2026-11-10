@@ -63,8 +63,8 @@ COMPLETION_ATTEMPTS = 5  # backoff 2+4+8+16s: rides out a Bentra deploy or reloa
 # Log streaming configuration
 LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() == 'true'
 
-# Canonical workflow definition path in a Bentra-stored version (must match the control plane).
-DEFAULT_WORKFLOW_FILE_PATH = ".bento/workflow/workflow.yml"
+# Workflow definition path when the job doesn't name one (must match the control plane).
+DEFAULT_WORKFLOW_FILE_PATH = "workflow.yml"
 
 # Every step runs under a strict shell: any failing command (including inside a
 # pipe) fails the step, so a workflow can't silently continue past an error.
@@ -914,6 +914,18 @@ def _step_end_event(index: int, status: str, exit_code=None, tool_versions=None)
     }
 
 
+def _run_directory(workspace_dir: str, working_directory) -> str | None:
+    """Where steps start: the version's working directory inside the workspace (the
+    workspace itself when there is none). None when it is missing or outside the workspace."""
+    if not working_directory:
+        return workspace_dir
+    root = Path(workspace_dir).resolve()
+    run_dir = (root / str(working_directory)).resolve()
+    if root not in run_dir.parents or not run_dir.is_dir():
+        return None
+    return str(run_dir)
+
+
 def _write_source_files(workspace_dir: str, files: list) -> str | None:
     """Materialize Bento-managed workflow files. Returns an error string if any
     path escapes the workspace."""
@@ -1072,13 +1084,23 @@ class WorkflowRunner:
             if workflow_file_path is None:
                 return
 
-            loaded = self._load_and_plan(workspace_dir, workflow_file_path, log_publisher, result, job=job)
+            # Steps, dependency installs and the bento_* files all live in the working
+            # directory; the rest of the repository is reachable from it (../tools).
+            working_directory = (job.get("source") or {}).get("working_directory")
+            run_dir = _run_directory(workspace_dir, working_directory)
+            if run_dir is None:
+                _fail(result, f"The working directory '{working_directory}' isn't in the workflow's files")
+                return
+
+            loaded = self._load_and_plan(
+                workspace_dir, workflow_file_path, log_publisher, result, job=job, run_dir=run_dir
+            )
             if loaded is None:
                 return
             workflow, plan, declarations = loaded
 
             executor = WorkflowExecutor(
-                workspace_dir,
+                run_dir,
                 _job_form_data(job),
                 workflow_config=workflow,
                 timeout=job.get("metadata", {}).get("timeout_seconds", EXECUTION_TIMEOUT),
@@ -1193,9 +1215,12 @@ class WorkflowRunner:
                 return None
         return source.get("workflow_file_path") or DEFAULT_WORKFLOW_FILE_PATH
 
-    def _load_and_plan(self, workspace_dir, workflow_file_path, log_publisher, result, job=None):
+    def _load_and_plan(self, workspace_dir, workflow_file_path, log_publisher, result, job=None,
+                       run_dir=None):
         """Parse the workflow YAML, build the step plan and submit it to Bentra.
-        Returns (workflow, plan) or None on failure / veto."""
+        ``workflow_file_path`` is relative to the workspace; dependency manifests are looked
+        for in ``run_dir`` (the working directory). Returns (workflow, plan) or None on
+        failure / veto."""
         workflow = self.load_workflow(workspace_dir, workflow_file_path)
         if not workflow:
             _fail(result, f"Failed to load or parse workflow YAML file at '{workflow_file_path}'")
@@ -1222,7 +1247,9 @@ class WorkflowRunner:
         if dispatch_error:
             _fail(result, f"Invalid workflow YAML format: {dispatch_error}")
             return None
-        plan = build_step_plan(workflow, workspace_dir, publish_datasets=bool(declarations))
+        plan = build_step_plan(
+            workflow, run_dir or workspace_dir, publish_datasets=bool(declarations)
+        )
         if log_publisher is not None:
             ok, reason = log_publisher.publish_plan(
                 plan,

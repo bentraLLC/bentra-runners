@@ -7,7 +7,10 @@ RUNNERS_DIR = Path(__file__).resolve().parents[1]
 if str(RUNNERS_DIR) not in sys.path:
     sys.path.insert(0, str(RUNNERS_DIR))
 
-from worker import DEFAULT_WORKFLOW_FILE_PATH, WorkflowRunner
+import os
+import tempfile
+
+from worker import DEFAULT_WORKFLOW_FILE_PATH, WorkflowRunner, _run_directory
 
 
 def _build_job(source_extra=None, top_level_extra=None):
@@ -25,7 +28,7 @@ def _build_job(source_extra=None, top_level_extra=None):
         "vcs_connector": None,
         "source": {
             "version_number": 3,
-            "workflow_file_path": ".bento/workflow/workflow.yml",
+            "workflow_file_path": "workflow.yml",
             "commit_sha": "a" * 40,
             "snapshot": {"sha256": "b" * 64, "size": 100},
             **(source_extra or {}),
@@ -79,7 +82,7 @@ def _run(job, load_workflow_return, log_streaming=False, log_publisher_cls=None)
 
 class WorkflowFilePathResolutionTests(unittest.TestCase):
     def test_default_path_is_lowercase_canonical(self):
-        self.assertEqual(DEFAULT_WORKFLOW_FILE_PATH, ".bento/workflow/workflow.yml")
+        self.assertEqual(DEFAULT_WORKFLOW_FILE_PATH, "workflow.yml")
 
     def test_uses_the_versions_workflow_file_path(self):
         job = _build_job(source_extra={"workflow_file_path": "custom/dir/wf.yml"})
@@ -117,6 +120,88 @@ class WorkflowFilePathResolutionTests(unittest.TestCase):
         posted = runner.post_completion.call_args.args[1]
         self.assertEqual(posted["status"], "failed")
         self.assertIn("no workflow version", posted["error"])
+
+
+class WorkingDirectoryTests(unittest.TestCase):
+    """Steps start in the version's working directory; the workflow file is still found
+    from the workspace root."""
+
+    def _run_in(self, working_directory, make=("inventory",)):
+        job = _build_job(source_extra={
+            "working_directory": working_directory,
+            "workflow_file_path": "inventory/workflow.yml",
+        })
+        runner = WorkflowRunner()
+        runner.post_completion = MagicMock()
+        runner.load_workflow = MagicMock(
+            return_value={"steps": [{"name": "Init", "run": "echo hi"}]}
+        )
+
+        def extract(job_id, sha256, size, workspace_dir):
+            for folder in make:
+                os.makedirs(os.path.join(workspace_dir, folder))
+
+        runner.snapshot_client.fetch = MagicMock(side_effect=extract)
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", False),
+            patch("worker.WorkflowExecutor", return_value=_mock_executor()) as executor_cls,
+            patch.object(runner.secrets_client, "fetch_run_secrets", return_value={}),
+        ):
+            runner.process_job(job)
+        return runner, executor_cls
+
+    def test_executor_runs_in_the_working_directory(self):
+        runner, executor_cls = self._run_in("inventory")
+
+        workspace = runner.load_workflow.call_args.args[0]
+        self.assertEqual(runner.load_workflow.call_args.args[1], "inventory/workflow.yml")
+        self.assertEqual(
+            executor_cls.call_args.args[0], os.path.join(os.path.realpath(workspace), "inventory")
+        )
+        self.assertEqual(runner.post_completion.call_args.args[1]["status"], "success")
+
+    def test_no_working_directory_runs_at_the_workspace_root(self):
+        runner, executor_cls = self._run_in("")
+
+        self.assertEqual(executor_cls.call_args.args[0], runner.load_workflow.call_args.args[0])
+
+    def test_missing_working_directory_fails_the_job(self):
+        runner, executor_cls = self._run_in("nowhere")
+
+        posted = runner.post_completion.call_args.args[1]
+        self.assertEqual(posted["status"], "failed")
+        self.assertIn("working directory 'nowhere'", posted["error"])
+        executor_cls.assert_not_called()
+
+    def test_run_directory_stays_inside_the_workspace(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            os.makedirs(os.path.join(workspace, "a", "b"))
+            self.assertEqual(_run_directory(workspace, ""), workspace)
+            self.assertEqual(_run_directory(workspace, None), workspace)
+            self.assertEqual(
+                _run_directory(workspace, "a/b"), os.path.join(os.path.realpath(workspace), "a", "b")
+            )
+            for escape in ("..", "../outside", "/etc", "a/../..", "a/missing"):
+                self.assertIsNone(_run_directory(workspace, escape), escape)
+
+    def test_steps_reach_sibling_folders_from_the_working_directory(self):
+        from worker import WorkflowExecutor
+
+        with tempfile.TemporaryDirectory() as workspace:
+            os.makedirs(os.path.join(workspace, "inventory"))
+            os.makedirs(os.path.join(workspace, "tools"))
+            with open(os.path.join(workspace, "tools", "shared.txt"), "w") as fh:
+                fh.write("shared-content\n")
+            executor = WorkflowExecutor(
+                _run_directory(workspace, "inventory"), {}, workflow_config={}
+            )
+            outcome = executor.execute_step(
+                "Read", "basename \"$PWD\" && cat ../tools/shared.txt"
+            )
+
+        self.assertEqual(outcome["status"], "success", outcome)
+        self.assertIn("inventory", outcome["stdout"])
+        self.assertIn("shared-content", outcome["stdout"])
 
 
 def _mock_publisher():

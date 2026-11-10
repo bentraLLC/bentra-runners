@@ -166,7 +166,7 @@ class LocalSourceTests(ProcessJobHarness):
     def _local_job(self, files):
         job = _build_job()
         job["source"] = {
-            "workflow_file_path": ".bento/workflow/workflow.yml",
+            "workflow_file_path": "workflow.yml",
             "version_number": 3,
             "files": files,
         }
@@ -182,12 +182,12 @@ class LocalSourceTests(ProcessJobHarness):
 
         self.runner.load_workflow = MagicMock(side_effect=fake_load)
         posted = self.run_job(self._local_job([
-            {"path": ".bento/workflow/workflow.yml", "content": "steps: []\n"},
+            {"path": "workflow.yml", "content": "steps: []\n"},
             {"path": "scripts/run.sh", "content": "echo"},
         ]))
 
         self.runner.snapshot_client.fetch.assert_not_called()
-        self.assertEqual(seen["path"], ".bento/workflow/workflow.yml")
+        self.assertEqual(seen["path"], "workflow.yml")
         self.assertEqual(seen["content"], "steps: []\n")
         self.assertEqual(posted["status"], "success")
 
