@@ -7,13 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.13.1] - 2026-11-09
+## [0.13.2] - 2026-11-09
 
-The first published 0.13 release: 0.13.0 failed the image scan and was never published.
+The first published 0.13 release: 0.13.0 and 0.13.1 failed the image scan and were never
+published.
 
 ### Security
-- The image upgrades its Debian packages at build time, picking up the zlib1g fix for
-  CVE-2026-76844 and CVE-2026-85091 that the `python:3.11-slim` base image doesn't carry yet.
+- Both images (runner and orchestrator) upgrade their Debian packages at build time, picking
+  up the zlib1g fix for CVE-2026-76844 and CVE-2026-85091 that the `python:3.11-slim` base
+  image doesn't carry yet.
+
+## [0.13.1] - 2026-11-09
+
+Never published: the orchestrator image still failed the scan. Use 0.13.2.
 
 ## [0.13.0] - 2026-11-09
 
