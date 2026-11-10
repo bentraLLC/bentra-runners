@@ -7,10 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-11-09
+
+The first published 0.13 release: 0.13.0 failed the image scan and was never published.
+
+### Security
+- The image upgrades its Debian packages at build time, picking up the zlib1g fix for
+  CVE-2026-76844 and CVE-2026-85091 that the `python:3.11-slim` base image doesn't carry yet.
+
 ## [0.13.0] - 2026-11-09
 
-Needs a Bentra control plane with working directories; Bentra requires 0.13.0 and answers
-older runners with 426.
+Never published (image scan failed); use 0.13.1. Needs a Bentra control plane with working
+directories; Bentra requires 0.13.0 and answers older runners with 426.
 
 ### Changed
 - Steps start in the version's working directory (`source.working_directory` in the job

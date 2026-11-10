@@ -5,8 +5,10 @@
 # Stage 1: Base system dependencies
 FROM python:3.11-slim AS base
 
-# Install core system tools required for workflow execution
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Install core system tools required for workflow execution. Upgrade the base image's own
+# packages first: Debian security fixes (e.g. zlib1g) often land before a new python:slim tag.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
     git \
     curl \
     wget \
