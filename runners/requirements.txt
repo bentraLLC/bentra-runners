@@ -1,6 +1,6 @@
 # Floor set by a security advisory: requests>=2.33.0.
 PyYAML==6.0.1
-requests==2.33.0
+requests==2.34.2
 prometheus_client==0.26.0
 jsonschema==4.26.0
 cryptography==50.0.0
