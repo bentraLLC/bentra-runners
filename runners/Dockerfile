@@ -27,7 +27,10 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel
 COPY --from=node:22-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=node:22-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    # The npm bundled with the Node image lags its own dependency fixes (image scan).
+    && npm install -g npm@11 \
+    && npm cache clean --force
 
 # Stage 2: Install kubectl
 FROM base AS kubectl
