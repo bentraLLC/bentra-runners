@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-11-11
+
+### Security
+- Form answers and runtime variables become step env vars only under a plain identifier that
+  no shell, loader, interpreter, package manager or the runner reads. A submitter could
+  previously send `bash_env`, `ld_preload`, `pythonpath` or `pip_index_url` and run code in
+  every step. Refused inputs stay in `bento_inputs.json`; the step log lists them.
+- `bento.env` single-quotes every value (`$()` and backticks in an answer used to run when a
+  step sourced it), and it and `bento_inputs.json` are written mode 0600.
+
 ## [0.14.1] - 2026-11-10
 
 The first published 0.14 release: 0.14.0 failed its tests on Linux and was never published.
