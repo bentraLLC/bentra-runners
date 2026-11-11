@@ -50,8 +50,9 @@ actions:
       required: [greeting]
 """
 
+# Bash only: the action's environment is an allowlist, so nothing else is sure to be usable.
 GREET = """\
-name=$(python3 -c 'import json,os;print(json.load(open(os.environ["BENTRA_INPUT_FILE"]))["name"])')
+name=$(sed -E 's/.*"name": *"([^"]*)".*/\\1/' "$BENTRA_INPUT_FILE")
 echo "greeting $name"
 echo "warn" >&2
 printf '{"greeting": "hello %s", "token": "issued-secret-value"}' "$name" > "$BENTRA_OUTPUT_FILE"
@@ -315,11 +316,11 @@ def test_action_reads_inputs_and_writes_outputs(tmp_path):
 def test_environment_is_an_allowlist(tmp_path, monkeypatch):
     monkeypatch.setenv("BENTRA_RUNNER_TOKEN", "rnr_secret")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
-    script = 'env | sort > "$BENTRA_TEMP_DIR/env"; ' \
-             'python3 -c \'import json,os;json.dump({"greeting": open(os.environ["BENTRA_TEMP_DIR"]' \
-             '+"/env").read()}, open(os.environ["BENTRA_OUTPUT_FILE"],"w"))\''
+    script = 'printf \'{"greeting": "%s"}\' "$(env | cut -d= -f1 | sort | tr "\\n" " ")" ' \
+             '> "$BENTRA_OUTPUT_FILE"'
     outcome = run(prepared_module(tmp_path, script))
-    names = {line.split("=", 1)[0] for line in outcome.outputs["greeting"].splitlines()}
+    assert outcome.status == "success", outcome.error
+    names = set(outcome.outputs["greeting"].split())
     assert "BENTRA_RUNNER_TOKEN" not in names and "AWS_SECRET_ACCESS_KEY" not in names
     assert {"BENTRA_INPUT_FILE", "BENTRA_OUTPUT_FILE", "BENTRA_CONTEXT_FILE",
             "BENTRA_MODULE_DIR", "PATH", "HOME"} <= names
@@ -328,7 +329,8 @@ def test_environment_is_an_allowlist(tmp_path, monkeypatch):
 
 def test_connection_travels_only_in_a_private_file_that_is_removed(tmp_path):
     script = (
-        'stat -f %Lp "$BENTRA_CONNECTION_FILE" 2>/dev/null || stat -c %a "$BENTRA_CONNECTION_FILE"\n'
+        # GNU stat first: on Linux `stat -f` succeeds and prints filesystem details.
+        'stat -c %a "$BENTRA_CONNECTION_FILE" 2>/dev/null || stat -f %Lp "$BENTRA_CONNECTION_FILE"\n'
         'echo "path=$BENTRA_CONNECTION_FILE"\n'
         'env | grep -c connection-secret-value || true\n'
         'printf \'{"greeting": "ok"}\' > "$BENTRA_OUTPUT_FILE"\n'

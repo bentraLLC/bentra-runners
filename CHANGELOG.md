@@ -7,7 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.14.0] - 2026-11-10
+## [0.14.1] - 2026-11-10
+
+The first published 0.14 release: 0.14.0 failed its tests on Linux and was never published.
+
+### Fixed
+- A module action's environment keeps `LD_LIBRARY_PATH`, so a Python or Node installed
+  outside the system paths can still start.
 
 ### Added
 - Module steps: a workflow step with `module: {name, version, action, connection, inputs}`

@@ -32,6 +32,8 @@ PASSTHROUGH_ENV = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
     "CURL_CA_BUNDLE",
+    # Interpreters installed outside the system paths need it to find their own libraries.
+    "LD_LIBRARY_PATH",
 )
 
 
