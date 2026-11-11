@@ -74,9 +74,8 @@ cd runners
 
 ### Kubernetes — Operations
 ```bash
-kubectl apply -f runners/kubernetes_deployment/configmap.yaml
-kubectl apply -f runners/kubernetes_deployment/scaledjob.yaml
-kubectl get pods,jobs -n bento-dev -l app=workflow-runner
+helm upgrade --install bentra-runner charts/bentra-runner -n bentra-runners --set runner.token=rnr_...
+kubectl get pods,jobs -n bentra-runners
 kubectl logs -f job/<job-name> -n bento-dev
 ```
 
@@ -112,9 +111,9 @@ other keys become `details`; escape `,` as `%2C` and `::` as `%3A%3A`.
 
 ## Worker Modes
 
-- **Ephemeral (default)**: `python worker.py` — polls once, processes one job, exits with code 0 (success), 1 (job failure), 2 (infrastructure error), 3 (no job). Used by KEDA ScaledJob.
-- **Continuous**: `python worker.py --continuous` — long-running poll loop with health server (`:8080/health`, `:8080/ready`).
-- **Prefetched**: Set `BENTRA_PREFETCHED_JOB='{...}'` — used by Docker orchestrator. Worker skips polling and processes the provided job JSON directly.
+- **Claimer + executor** (Helm chart, `handoff.py`): `--claimer` holds `BENTRA_RUNNER_TOKEN`, polls, hands the job to the executor container through `/handoff/ctl` (read-only to the executor) and heartbeats it; `--executor` (uid 1001, no token) is PID 1, runs each job as `worker.py --run-job` (job on stdin), then `kill(-1, SIGKILL)` and wipes `/workspace`, `/tmp`, `/home/runner` and `/executor-state` before releasing the handoff flock. `--once` on both for one-job pods (KEDA ScaledJob). Never give the executor the token: it refuses to start with one.
+- **Prefetched**: Set `BENTRA_PREFETCHED_JOB='{...}'` — used by Docker orchestrator. Worker skips polling and processes the provided job JSON directly, with the job's attempt token only.
+- **Ephemeral / continuous**: `python worker.py` / `--continuous` — one process polls and runs steps, so steps can read the token. Local development only.
 
 ## Orchestrator Design
 
@@ -124,10 +123,11 @@ other keys become `details`; escape `,` as `%2C` and `::` as `%3A%3A`.
 - Job queue: `queue.Queue(maxsize=MAX_REPLICAS)` — buffers jobs when at capacity
 - Poll throttle: skips polling when `active + queued >= MAX_REPLICAS` to avoid over-claiming jobs
 - Worker containers spawned with `remove=True` (Docker auto-removes on exit), labelled `bentra.managed=orchestrator`
-- Passes job to worker via `BENTRA_PREFETCHED_JOB` environment variable (full JSON)
+- Passes job to worker via `BENTRA_PREFETCHED_JOB` environment variable (full JSON); never the runner token
+- Heartbeats each active worker's job every 45s (instance id = container name), since the worker has no token
 
 ## Configuration
 
 Key worker env vars: `BENTRA_API_URL`, `BENTRA_RUNNER_TOKEN`, `BENTRA_RUNNER_NAME`, `BENTRA_RUNNER_LABELS`, `BENTRA_TLS_VERIFY`, `EXECUTION_TIMEOUT` (1800s), `STEP_TIMEOUT` (300s), `LOG_STREAMING_ENABLED`.
 
-Kubernetes config in `runners/kubernetes_deployment/configmap.yaml`. Secrets in `secret.yaml` (gitignored, create from `secret.example.yaml`).
+Kubernetes config comes from the Helm chart values (`charts/bentra-runner/values.yaml`); the runner token is the chart's Secret, mounted only in the claimer.

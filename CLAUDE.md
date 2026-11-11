@@ -14,10 +14,11 @@ All runner/orchestrator source lives under `runners/`, which has its own more de
 bentra-runners/
 ├── runners/                    # Worker + orchestrator source (see runners/CLAUDE.md)
 │   ├── worker.py                 Main runner: polls jobs, prepares the version (snapshot or files), executes workflow steps
-│   ├── orchestrator.py           Docker orchestrator: spawns ephemeral worker containers
+│   ├── orchestrator.py           Docker orchestrator: spawns ephemeral worker containers (no runner token; it heartbeats them)
+│   ├── handoff.py                Claimer/executor split: the runner token never reaches a step (audit H2)
 │   ├── Dockerfile                Worker image (Python 3.11-slim + kubectl + tfenv/tofuenv)
 │   ├── Dockerfile.orchestrator   Orchestrator image (lightweight, no IaC tooling)
-│   ├── kubernetes_deployment/    Raw K8s manifests (ConfigMap, Secret, ScaledJob, RBAC)
+│   ├── kubernetes_deployment/    Supporting K8s manifests (RBAC, pushgateway); runners deploy only via the Helm chart
 │   ├── deploy.sh                 Build + deploy to a Kind cluster
 │   ├── install.sh                Install runner as a systemd service on a VM
 │   └── tests/                    pytest suite
@@ -76,7 +77,7 @@ Two deployment topologies produce the same worker container, wired differently:
 
 ```
 Docker (local dev):   Bentra API → orchestrator.py (Docker)      → ephemeral worker containers (one per job)
-Kubernetes (prod):    Bentra API → KEDA ScaledJob                → ephemeral worker pods (one per job)
+Kubernetes (prod):    Bentra API → claimer container (token)     → executor container (no token, wiped after each job); Deployment or KEDA ScaledJob (--once)
 ```
 
 The worker polls `GET /api/v1/runner/jobs/next/` (200 = job claimed, 204 = none); jobs are claimed server-side on first return, so the orchestrator's poll throttle (skip polling once `active + queued >= MAX_REPLICAS`) exists to avoid over-claiming work it can't run yet. See `runners/CLAUDE.md` for the full breakdown of worker modes (ephemeral/continuous/prefetched), orchestrator internals, and configuration env vars.

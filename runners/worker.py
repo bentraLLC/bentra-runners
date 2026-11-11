@@ -983,7 +983,8 @@ class WorkflowRunner:
         # Setup HTTP session with bearer token auth and identity headers
         self._session = requests.Session()
         self._session.verify = BENTRA_TLS_VERIFY
-        self._session.headers["Authorization"] = f"Bearer {BENTRA_RUNNER_TOKEN}"
+        if BENTRA_RUNNER_TOKEN:  # an executor has none: job calls use the attempt token
+            self._session.headers["Authorization"] = f"Bearer {BENTRA_RUNNER_TOKEN}"
         self._session.headers["X-Runner-Instance-Id"] = RUNNER_INSTANCE_ID
         self._session.headers["X-Runner-Name"] = RUNNER_NAME
         self._session.headers["X-Runner-Version"] = __version__
@@ -1096,8 +1097,10 @@ class WorkflowRunner:
             job_id = job["job_id"]
             logger.info(f"Processing job: {job_id}")
 
-            heartbeat = ActiveHeartbeat(self._session, BENTRA_API_URL, RUNNER_INSTANCE_ID, __version__, str(job_id))
-            heartbeat.start()
+            if BENTRA_RUNNER_TOKEN:  # in an executor the claimer heartbeats (handoff.py)
+                heartbeat = ActiveHeartbeat(self._session, BENTRA_API_URL, RUNNER_INSTANCE_ID,
+                                            __version__, str(job_id))
+                heartbeat.start()
 
             execution_logger = StructuredLogger(
                 name="WorkflowRunner",
@@ -1597,6 +1600,19 @@ class WorkflowRunner:
     def start_consuming(self):
         """Start consuming jobs from Bentra API (continuous mode)"""
         logger.info(f"Starting continuous runner, polling {BENTRA_API_URL}...")
+        while True:
+            # Claimed already, even if a stop arrived during the poll: Bento has no way to
+            # hand it back, so it runs before the loop exits.
+            job = self.claim_next()
+            if job is None:
+                break
+            self.process_job(job)
+        logger.info("Stopped claiming jobs; no job in progress. Exiting.")
+        _report_health("idle", mode="continuous")
+
+    def claim_next(self, once: bool = False) -> dict | None:
+        """Long-poll jobs/next/ until a job is claimed. None once a stop is requested, or
+        (with `once`) when nothing is queued."""
         while not _stopping.is_set():
             try:
                 resp = self._session.get(
@@ -1605,18 +1621,17 @@ class WorkflowRunner:
                 )
                 if resp.status_code == 204:
                     _connectivity.record_success()
+                    if once:
+                        return None
                     continue  # poll renewed presence; re-poll immediately
                 if resp.ok:
                     _connectivity.record_success()
                     try:
-                        job = resp.json()
+                        return resp.json()
                     except ValueError as e:
                         logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
                         _stopping.wait(5)
                         continue
-                    # Claimed already, even if a stop arrived during the poll: Bento has
-                    # no way to hand it back, so it runs before the loop exits.
-                    self.process_job(job)
                 else:
                     _connectivity.record_failure(resp=resp)
                     logger.error(
@@ -1634,8 +1649,17 @@ class WorkflowRunner:
                     logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
                     sys.exit(EXIT_INFRASTRUCTURE)
                 _stopping.wait(5)
-        logger.info("Stopped claiming jobs; no job in progress. Exiting.")
-        _report_health("idle", mode="continuous")
+        return None
+
+    def heartbeat(self, job: dict) -> None:
+        """Renew a job's lease for an executor that runs it (claimer side, handoff.py)."""
+        self._session.put(
+            f"{BENTRA_API_URL}/api/v1/runner/heartbeat/",
+            json={"instance_id": RUNNER_INSTANCE_ID, "runner_name": RUNNER_NAME,
+                  "version": __version__, "job_id": str(job.get("job_id", ""))},
+            headers={ATTEMPT_TOKEN_HEADER: str(job.get("attempt_token") or "")},
+            timeout=5,
+        )
 
     def process_single_job(self):
         """
@@ -1737,7 +1761,63 @@ def parse_args():
         default=False,
         help='Run in continuous mode (long-running deployment). Default is ephemeral mode (single job).'
     )
+    role = parser.add_mutually_exclusive_group()
+    role.add_argument('--claimer', action='store_true',
+                      help='Hold the pool token: claim jobs and hand them to the executor '
+                           'container (handoff.py). Never runs a step.')
+    role.add_argument('--executor', action='store_true',
+                      help='Run the jobs the claimer hands over, without the pool token.')
+    role.add_argument('--run-job', action='store_true',
+                      help='Internal: run one job read from stdin (the executor\'s child).')
+    parser.add_argument('--once', action='store_true',
+                        help='With --claimer/--executor: one job, then exit (one-job pods).')
     return parser.parse_args()
+
+
+def run_claimer(once: bool) -> int:
+    """The pool-token side of a claimer/executor pod (handoff.py)."""
+    import threading
+
+    import handoff
+
+    if not BENTRA_API_URL or not BENTRA_RUNNER_TOKEN:
+        logger.error("BENTRA_API_URL and BENTRA_RUNNER_TOKEN are required")
+        return EXIT_INFRASTRUCTURE
+    runner = WorkflowRunner()
+    claimer = handoff.Claimer(lambda: runner.claim_next(once=once), runner.heartbeat)
+    if once:
+        handled = claimer.run_once(stop_when_idle=True)
+        claimer.stop()
+        return EXIT_SUCCESS if handled else EXIT_NO_MESSAGE
+    threading.Thread(target=start_health_server, daemon=True).start()
+    _report_health("idle", mode="continuous")
+    while not _stopping.is_set():
+        claimer.run_once()
+    claimer.stop()
+    _report_health("idle", mode="continuous")
+    return EXIT_SUCCESS
+
+
+def run_executor(once: bool) -> int:
+    """The step side: PID 1 of a container that has no pool token (handoff.py)."""
+    import handoff
+
+    if BENTRA_RUNNER_TOKEN:
+        logger.error("The executor must not have BENTRA_RUNNER_TOKEN; only the claimer holds it")
+        return EXIT_INFRASTRUCTURE
+    return handoff.Supervisor(handoff.run_job_in_child).serve(once=once)
+
+
+def run_job_from_stdin() -> int:
+    """One job (the executor's child process), with its attempt token only."""
+    try:
+        job = json.loads(sys.stdin.read())
+    except json.JSONDecodeError as e:
+        logger.error(f"The job handed over is not valid JSON: {e}")
+        return EXIT_INFRASTRUCTURE
+    runner = WorkflowRunner()
+    runner.process_job(job)
+    return EXIT_SUCCESS if runner.last_job_success else EXIT_JOB_FAILURE
 
 
 def _print_banner(version: str, mode: str) -> None:
@@ -1791,9 +1871,8 @@ def main():
         if not BENTRA_API_URL:
             logger.error("BENTRA_API_URL is not configured")
             sys.exit(EXIT_INFRASTRUCTURE)
-        if not BENTRA_RUNNER_TOKEN:
-            logger.error("BENTRA_RUNNER_TOKEN is not configured")
-            sys.exit(EXIT_INFRASTRUCTURE)
+        # No BENTRA_RUNNER_TOKEN here: the orchestrator keeps it, job calls use the job's
+        # attempt token.
         try:
             _job = json.loads(_prefetched_raw)
         except json.JSONDecodeError as e:
@@ -1811,11 +1890,21 @@ def main():
     if not BENTRA_API_URL:
         logger.error("BENTRA_API_URL is not configured")
         sys.exit(EXIT_INFRASTRUCTURE)
+    args = parse_args()
+    if args.run_job:
+        sys.exit(run_job_from_stdin())
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+    if args.claimer:
+        _print_banner(__version__, "claimer")
+        sys.exit(run_claimer(args.once))
+    if args.executor:
+        _print_banner(__version__, "executor")
+        sys.exit(run_executor(args.once))
     if not BENTRA_RUNNER_TOKEN:
         logger.error("BENTRA_RUNNER_TOKEN is not configured")
         sys.exit(EXIT_INFRASTRUCTURE)
 
-    args = parse_args()
     _print_banner(__version__, "continuous" if args.continuous else "ephemeral")
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)

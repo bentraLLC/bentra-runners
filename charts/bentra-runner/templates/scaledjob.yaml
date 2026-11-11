@@ -24,68 +24,7 @@ spec:
           {{- toYaml . | nindent 10 }}
         {{- end }}
       spec:
-        serviceAccountName: {{ include "bentra-runner.serviceAccountName" . }}
-        terminationGracePeriodSeconds: {{ include "bentra-runner.terminationGracePeriodSeconds" . }}
-        automountServiceAccountToken: true
-        restartPolicy: Never
-        {{- with .Values.imagePullSecrets }}
-        imagePullSecrets:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
-        {{- with .Values.nodeSelector }}
-        nodeSelector:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
-        {{- with .Values.tolerations }}
-        tolerations:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
-        {{- with .Values.affinity }}
-        affinity:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 1000
-          fsGroup: 1000
-        containers:
-          - name: worker
-            image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-            imagePullPolicy: {{ .Values.image.pullPolicy }}
-            command: ["python3", "/app/worker.py"]
-            securityContext:
-              allowPrivilegeEscalation: false
-              capabilities:
-                drop: ["ALL"]
-            resources:
-              {{- toYaml .Values.resources | nindent 14 }}
-            envFrom:
-              - configMapRef:
-                  name: {{ include "bentra-runner.fullname" . }}-config
-              - secretRef:
-                  name: {{ include "bentra-runner.fullname" . }}-secrets
-            {{- with .Values.extraEnv }}
-            env:
-              {{- toYaml . | nindent 14 }}
-            {{- end }}
-            volumeMounts:
-              - name: workspace
-                mountPath: /workspace
-              {{- with .Values.extraVolumeMounts }}
-              {{- toYaml . | nindent 14 }}
-              {{- end }}
-        volumes:
-          - name: workspace
-            {{- if .Values.workspace.existingClaim }}
-            persistentVolumeClaim:
-              claimName: {{ .Values.workspace.existingClaim }}
-            {{- else }}
-            emptyDir:
-              sizeLimit: {{ .Values.workspace.size }}
-            {{- end }}
-          {{- with .Values.extraVolumes }}
-          {{- toYaml . | nindent 10 }}
-          {{- end }}
+        {{- include "bentra-runner.podSpec" (dict "root" . "once" true) | nindent 8 }}
 
   pollingInterval: {{ .Values.keda.pollingInterval }}
   successfulJobsHistoryLimit: {{ .Values.keda.successfulJobsHistoryLimit }}

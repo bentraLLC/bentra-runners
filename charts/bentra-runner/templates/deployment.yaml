@@ -1,5 +1,6 @@
 {{- if .Values.deployment.enabled }}
-# Always-on runner — long-polls Bentra over HTTPS and processes jobs as they arrive.
+# Always-on runner — long-polls Bentra over HTTPS and processes jobs as they arrive
+# (claimer + executor containers: templates/_pod.tpl).
 # Default mode. No external dependencies beyond the runner token and control plane URL.
 apiVersion: apps/v1
 kind: Deployment
@@ -25,81 +26,5 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "bentra-runner.serviceAccountName" . }}
-      terminationGracePeriodSeconds: {{ include "bentra-runner.terminationGracePeriodSeconds" . }}
-      automountServiceAccountToken: true
-      {{- with .Values.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.affinity }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
-      containers:
-        - name: worker
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["python3", "/app/worker.py", "--continuous"]
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-          ports:
-            - name: health
-              containerPort: 8080
-              protocol: TCP
-          resources:
-            {{- toYaml .Values.resources | nindent 12 }}
-          envFrom:
-            - configMapRef:
-                name: {{ include "bentra-runner.fullname" . }}-config
-            - secretRef:
-                name: {{ include "bentra-runner.fullname" . }}-secrets
-          {{- with .Values.extraEnv }}
-          env:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-          volumeMounts:
-            - name: workspace
-              mountPath: /workspace
-            {{- with .Values.extraVolumeMounts }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
-          livenessProbe:
-            httpGet:
-              path: /health
-              port: 8080
-            initialDelaySeconds: 30
-            periodSeconds: 10
-          readinessProbe:
-            httpGet:
-              path: /ready
-              port: 8080
-            initialDelaySeconds: 10
-            periodSeconds: 5
-      volumes:
-        - name: workspace
-          {{- if .Values.workspace.existingClaim }}
-          persistentVolumeClaim:
-            claimName: {{ .Values.workspace.existingClaim }}
-          {{- else }}
-          emptyDir:
-            sizeLimit: {{ .Values.workspace.size }}
-          {{- end }}
-        {{- with .Values.extraVolumes }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+      {{- include "bentra-runner.podSpec" (dict "root" . "once" false) | nindent 6 }}
 {{- end }}

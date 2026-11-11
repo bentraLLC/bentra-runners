@@ -111,32 +111,11 @@ fi
 
 # Deploy to Kubernetes
 if [ "$SKIP_DEPLOY" = false ]; then
-    log_info "Deploying to Kubernetes namespace: ${NAMESPACE}"
-
-    # Apply manifests
-    log_info "Applying ServiceAccount..."
-    kubectl apply -f kubernetes_deployment/serviceaccount.yaml
-
-    log_info "Applying ConfigMap..."
-    kubectl apply -f kubernetes_deployment/configmap.yaml
-
-    if [ -f kubernetes_deployment/secret.yaml ]; then
-        log_info "Applying Secret..."
-        kubectl apply -f kubernetes_deployment/secret.yaml
-    else
-        log_warn "kubernetes_deployment/secret.yaml not found; skipping. (See kubernetes_deployment/secret.example.yaml)"
-    fi
-
-    # Using ScaledJob for ephemeral workers (self-destruct after each job)
-    log_info "Applying ScaledJob (ephemeral workers)..."
-    kubectl apply -f kubernetes_deployment/scaledjob.yaml
-
-    log_info "Deployment complete"
-
-    # Show status
-    echo ""
-    log_info "Current pod/job status:"
-    kubectl get pods,jobs -n "${NAMESPACE}" -l app=workflow-runner
+    # Runners deploy only with the Helm chart: it splits each pod into a claimer (runner
+    # token) and an executor (steps, no token). The raw single-container manifests are gone.
+    log_info "Deploy with the Helm chart, for example:"
+    echo "  helm upgrade --install bentra-runner ../charts/bentra-runner -n ${NAMESPACE} \\"
+    echo "    --reuse-values --set image.tag=<built tag>"
 else
     log_warn "Skipping Kubernetes deployment"
 fi

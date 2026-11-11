@@ -7,6 +7,38 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-11-11
+
+### Security
+- The runner token never reaches a workflow step (Bentra audit H2). The Helm chart runs two
+  containers per pod: a **claimer** (`--claimer`) that holds the token, claims jobs and
+  heartbeats them, and an **executor** (`--executor`, uid 1001, no token, read-only root
+  filesystem) that runs each job with its attempt token only. After every job the
+  executor's PID-1 supervisor kills every leftover process and wipes `/workspace`, `/tmp`
+  and the home directory before the claimer may claim again (`runners/handoff.py`).
+- The Docker orchestrator no longer passes the runner token to worker containers; it
+  heartbeats their jobs itself.
+- Pods no longer mount a Kubernetes service account token; workflows that ran in-cluster
+  `kubectl` with the runner's service account need their own credentials now.
+- The executor's supervisor is not dumpable (a step can't ptrace it or read its memory or
+  fds, whatever `ptrace_scope` is), reaps orphaned processes during a job, and fails closed:
+  if leftovers survive the kill or the wipe (`/workspace`, `/tmp`, home, `/dev/shm`, its
+  state), it exits instead of taking another job. The claimer reads the executor's state
+  files without following links or blocking, and gives up on an executor that never starts
+  or dies mid-job; one-job pods have `activeDeadlineSeconds`.
+- The raw single-container manifests (`runners/kubernetes_deployment/deployment.yaml`,
+  `scaledjob.yaml`) are removed; runners deploy only with the Helm chart.
+
+### Changed
+- Chart: `claimer.uid`, `claimer.resources`, `executor.uid`; `resources` are the
+  executor's. `workspace.existingClaim` now backs the snapshot cache (`/cache`), not the
+  job workspace, which is wiped after every job; new `workspace.tmpSize`, `homeSize`,
+  `cacheSize`.
+- Module packages and Terraform/OpenTofu versions are installed per job (they live in the
+  wiped directories). Snapshot archives stay cached.
+- Needs Bentra with attempt-token authentication on job endpoints (`RUNNER_MIN_VERSION`
+  0.17.0).
+
 ## [0.16.0] - 2026-11-11
 
 ### Security

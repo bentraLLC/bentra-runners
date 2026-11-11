@@ -83,13 +83,24 @@ cd runners
 
 ## Worker modes
 
-The worker image (`bentra-runner`) supports three modes:
+Workflow steps never run in a process that holds the runner token (`rnr_...`). Bentra
+serves a job's secrets, code and logs to whoever presents that job's attempt token, which
+the claim hands out; the runner token only claims jobs.
 
 | Mode | Command | Use case |
 |------|---------|----------|
-| Ephemeral | `python worker.py` | Kubernetes KEDA ScaledJob (default) |
-| Continuous | `python worker.py --continuous` | Long-running deployment |
-| Prefetched | Set `BENTRA_PREFETCHED_JOB` env var | Spawned by Docker orchestrator |
+| Claimer + executor | `--claimer` and `--executor` (`--once` for one job) in two containers of one pod | Helm chart, Deployment and KEDA ScaledJob |
+| Prefetched | Set `BENTRA_PREFETCHED_JOB` env var | Spawned by the Docker orchestrator, which keeps the token |
+| Continuous / ephemeral | `python worker.py --continuous` / `python worker.py` | Local development only: steps share the process that holds the token |
+
+In a claimer/executor pod (`runners/handoff.py`) the claimer (uid 1000) holds the token,
+claims a job, writes it to a directory the executor can only read, and heartbeats it. The
+executor (uid 1001, no token, read-only root filesystem) runs the job in a child process;
+then its PID-1 supervisor kills every other process in the container and wipes
+`/workspace`, `/tmp` and the home directory before it releases the handoff lock, so nothing
+one job left behind sees the next. Terraform and OpenTofu versions install into the wiped
+home (`TFENV_CONFIG_DIR`, `TOFUENV_CONFIG_DIR`); module packages are re-installed per job;
+snapshot archives stay cached in `/cache` (re-hashed on every use).
 
 ---
 
@@ -102,7 +113,7 @@ bentra-runners/
 │   ├── Dockerfile.orchestrator # Orchestrator image (lightweight)
 │   ├── worker.py               # Workflow runner
 │   ├── orchestrator.py         # Docker orchestrator
-│   └── kubernetes_deployment/  # K8s manifests
+│   └── kubernetes_deployment/  # Supporting K8s manifests (RBAC, pushgateway); deploy runners with the Helm chart
 ├── charts/
 │   └── bentra-runner/          # Helm chart
 ├── docker-compose.yml          # Local Docker setup

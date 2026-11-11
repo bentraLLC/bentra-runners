@@ -77,10 +77,15 @@ LABEL org.opencontainers.image.version=${RUNNER_VERSION}
 # Ensure version managers are in PATH
 ENV PATH="/opt/tfenv/bin:/opt/tofuenv/bin:${PATH}"
 
-# Create non-root user and directories first (rarely changes, maximizes cache hits)
+# Create non-root users and directories first (rarely changes, maximizes cache hits).
+# appuser (1000) runs the runner or, in a claimer/executor pod, the claimer; stepuser (1001)
+# runs the executor, which never gets the pool token (handoff.py). Its home, workspace and
+# tmp are emptyDirs wiped after every job.
 RUN useradd -m -u 1000 appuser && \
-    mkdir -p /app /workspace && \
-    chown -R appuser:appuser /app /workspace /opt/tfenv /opt/tofuenv
+    useradd -M -u 1001 -d /home/runner stepuser && \
+    mkdir -p /app /workspace /home/runner /handoff /executor-state && \
+    chown -R appuser:appuser /app /workspace /opt/tfenv /opt/tofuenv /handoff && \
+    chown stepuser:stepuser /home/runner /executor-state
 
 WORKDIR /app
 
@@ -91,7 +96,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # Copy application code last (changes most frequently)
-COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py github_dispatch.py github_client.py github_step.py capabilities.py module_expressions.py module_manager.py module_contract.py module_step.py ./
+COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py handoff.py github_dispatch.py github_client.py github_step.py capabilities.py module_expressions.py module_manager.py module_contract.py module_step.py ./
 
 # Switch to non-root user for security
 USER appuser

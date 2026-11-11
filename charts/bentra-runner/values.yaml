@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/bentrallc/runner
-  tag: "0.16.0"
+  tag: "0.17.0"
   pullPolicy: IfNotPresent
 
 # imagePullSecrets: for private registry mirrors (enterprise / airgap)
@@ -42,6 +42,23 @@ keda:
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 5
 
+# Each pod runs two containers (Bentra audit H2). The claimer holds the runner token, claims
+# jobs and heartbeats them. The executor runs the steps as another user with no token, and
+# kills every leftover process and wipes its workspace, /tmp and home after each job.
+claimer:
+  uid: 1000
+  resources:
+    requests:
+      memory: "64Mi"
+      cpu: "50m"
+    limits:
+      memory: "256Mi"
+      cpu: "250m"
+
+executor:
+  uid: 1001
+
+# The executor's resources (it runs the steps).
 resources:
   requests:
     memory: "512Mi"
@@ -50,14 +67,16 @@ resources:
     memory: "2Gi"
     cpu: "2000m"
 
-# /workspace holds the runner's caches (snapshot archives, encrypted as Bentra stores them, at
-# /workspace/snapshots; module packages at /workspace/modules). Jobs run in their own temporary
-# directories. An emptyDir lives as long as the pod, so a Deployment runner reuses its cache
-# across jobs; a ScaledJob pod runs one job, so it only reuses a cache from existingClaim.
+# The executor's writable space. /workspace (job directories, module packages), /tmp and the
+# home directory are emptyDirs wiped after every job. Snapshot archives (encrypted as Bentra
+# stores them) are cached across jobs in /cache, re-hashed on every use.
 workspace:
   size: "5Gi"
-  # A ReadWriteMany PVC shared by every runner pod in place of the emptyDir (runners lock per
-  # archive, so they can share it safely).
+  tmpSize: "2Gi"
+  homeSize: "2Gi"
+  cacheSize: "5Gi"
+  # A ReadWriteMany PVC for the snapshot cache, shared by every runner pod, in place of the
+  # emptyDir (runners lock per archive, so they can share it safely).
   existingClaim: ""
   # Least recently used snapshot archives are dropped past this (bytes; 1 GiB).
   snapshotCacheBytes: "1073741824"
@@ -113,7 +132,8 @@ podAnnotations: {}
 
 podLabels: {}
 
-# Extra environment variables injected into the runner container
+# Extra environment variables injected into both containers. Steps can read them: never
+# put a secret here (use a Bentra variable collection).
 # Useful for custom CA bundles, proxy settings, tool overrides, etc.
 extraEnv: []
 # Example:
@@ -123,7 +143,8 @@ extraEnv: []
 #     - name: CUSTOM_TOOL_PATH
 #       value: "/usr/local/bin/mytool"
 
-# Extra volume mounts for the runner container (e.g. corporate CA bundle)
+# Extra volume mounts for the executor container (e.g. corporate CA bundle). They are not
+# wiped between jobs: mount read-only, never anything one job must not see from another.
 extraVolumeMounts: []
 # Example:
 #   extraVolumeMounts:

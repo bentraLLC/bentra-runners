@@ -113,6 +113,7 @@ def _print_banner(version: str) -> None:
 # ── Orchestrator ──────────────────────────────────────────────────────────────
 
 DRAIN_CHECK_SECONDS = 2
+HEARTBEAT_SECONDS = 45
 
 
 class Orchestrator:
@@ -137,6 +138,9 @@ class Orchestrator:
 
         # container_name → Container; mutated only under _lock
         self._active: dict[str, docker.models.containers.Container] = {}
+        # container_name → the job it runs: the orchestrator heartbeats it, since the worker
+        # has no pool token. Mutated only under _lock.
+        self._jobs: dict[str, dict] = {}
         self._lock = threading.Lock()
 
         # Bounded queue — never buffer more jobs than MAX_REPLICAS
@@ -295,7 +299,8 @@ class Orchestrator:
 
         env_vars = {
             "BENTRA_API_URL": BENTRA_API_URL,
-            "BENTRA_RUNNER_TOKEN": BENTRA_RUNNER_TOKEN,
+            # No BENTRA_RUNNER_TOKEN: the worker runs steps, so it gets only the job's
+            # attempt token (in the job). The orchestrator heartbeats for it.
             "BENTRA_RUNNER_NAME": BENTRA_RUNNER_NAME,
             "BENTRA_RUNNER_LABELS": BENTRA_RUNNER_LABELS,
             "BENTRA_TLS_VERIFY": "true" if BENTRA_TLS_VERIFY else "false",
@@ -317,6 +322,7 @@ class Orchestrator:
                 },
             )
             self._active[container_name] = container
+            self._jobs[container_name] = job
             logger.info(
                 f"Spawned {container_name} for job {job_id} "
                 f"(active: {len(self._active)}/{MAX_REPLICAS})"
@@ -337,9 +343,13 @@ class Orchestrator:
         Background daemon thread. Checks tracked containers every 2s and
         removes finished ones from the active registry.
         """
+        next_beat = time.monotonic() + HEARTBEAT_SECONDS
         while not self._shutdown.is_set():
             self._shutdown.wait(2)
             self._prune_finished()
+            if time.monotonic() >= next_beat:
+                self._heartbeat_active()
+                next_beat = time.monotonic() + HEARTBEAT_SECONDS
 
     def _prune_finished(self) -> None:
         """Remove stopped/exited containers from the _active dict."""
@@ -359,6 +369,7 @@ class Orchestrator:
 
             for name in finished:
                 del self._active[name]
+                self._jobs.pop(name, None)
 
         if finished:
             with self._lock:
@@ -369,6 +380,24 @@ class Orchestrator:
             )
             if remaining == 0:
                 self._report_health("idle")
+
+    def _heartbeat_active(self) -> None:
+        """Renew the lease of every job a worker is running. Best effort."""
+        with self._lock:
+            jobs = list(self._jobs.items())
+        # One presence entry per worker container: an instance holds one job at a time.
+        for container_name, job in jobs:
+            try:
+                self._session.put(
+                    f"{BENTRA_API_URL}/api/v1/runner/heartbeat/",
+                    json={"instance_id": container_name,
+                          "runner_name": BENTRA_RUNNER_NAME, "version": RUNNER_VERSION,
+                          "job_id": str(job.get("job_id", ""))},
+                    headers={"X-Attempt-Token": str(job.get("attempt_token") or "")},
+                    timeout=5,
+                )
+            except Exception as e:
+                logger.debug(f"Heartbeat for job {job.get('job_id')} failed: {e}")
 
     # ── Health reporting ──────────────────────────────────────────────────────
 

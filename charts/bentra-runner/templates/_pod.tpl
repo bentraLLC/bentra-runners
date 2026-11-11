@@ -1,0 +1,180 @@
+{{/*
+Runner pod spec, shared by the Deployment and the KEDA ScaledJob. Two containers (Bentra
+audit H2): the claimer holds the pool token, claims jobs and heartbeats them; the executor
+runs the steps under another uid with no pool token, and its PID-1 supervisor kills every
+leftover process and wipes workspace, tmp and home after each job (runners/handoff.py).
+Call with (dict "root" $ "once" bool).
+*/}}
+{{- define "bentra-runner.podSpec" -}}
+{{- $root := .root -}}
+{{- $v := $root.Values -}}
+{{- $once := .once -}}
+serviceAccountName: {{ include "bentra-runner.serviceAccountName" $root }}
+terminationGracePeriodSeconds: {{ include "bentra-runner.terminationGracePeriodSeconds" $root }}
+# Steps never need the Kubernetes API; a token here would be readable by them.
+automountServiceAccountToken: false
+{{- if $once }}
+restartPolicy: Never
+# A one-job pod whose other container died must not hold a slot forever.
+activeDeadlineSeconds: {{ add (include "bentra-runner.terminationGracePeriodSeconds" $root | int) 900 }}
+{{- end }}
+{{- with $v.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with $v.nodeSelector }}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with $v.tolerations }}
+tolerations:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with $v.affinity }}
+affinity:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+securityContext:
+  runAsNonRoot: true
+  fsGroup: {{ $v.claimer.uid }}
+  seccompProfile:
+    type: RuntimeDefault
+containers:
+  - name: claimer
+    image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+    imagePullPolicy: {{ $v.image.pullPolicy }}
+    command: ["python3", "/app/worker.py", "--claimer"{{ if $once }}, "--once"{{ end }}]
+    securityContext:
+      runAsUser: {{ $v.claimer.uid }}
+      runAsGroup: {{ $v.claimer.uid }}
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      {{- toYaml $v.claimer.resources | nindent 6 }}
+    envFrom:
+      - configMapRef:
+          name: {{ include "bentra-runner.fullname" $root }}-config
+      - secretRef:
+          name: {{ include "bentra-runner.fullname" $root }}-secrets
+    {{- with $v.extraEnv }}
+    env:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    volumeMounts:
+      - name: handoff
+        mountPath: /handoff
+      - name: executor-state
+        mountPath: /executor-state
+        readOnly: true
+      - name: claimer-tmp
+        mountPath: /tmp
+    {{- if not $once }}
+    ports:
+      - name: health
+        containerPort: 8080
+        protocol: TCP
+    livenessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      initialDelaySeconds: 30
+      periodSeconds: 10
+    readinessProbe:
+      httpGet:
+        path: /ready
+        port: 8080
+      initialDelaySeconds: 10
+      periodSeconds: 5
+    {{- end }}
+  - name: executor
+    image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+    imagePullPolicy: {{ $v.image.pullPolicy }}
+    command: ["python3", "/app/worker.py", "--executor"{{ if $once }}, "--once"{{ end }}]
+    securityContext:
+      runAsUser: {{ $v.executor.uid }}
+      runAsGroup: {{ $v.executor.uid }}
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      {{- toYaml $v.resources | nindent 6 }}
+    # Never the secret: the executor has no pool token, only each job's attempt token.
+    envFrom:
+      - configMapRef:
+          name: {{ include "bentra-runner.fullname" $root }}-config
+    env:
+      - name: HOME
+        value: /home/runner
+      - name: TMPDIR
+        value: /tmp
+      - name: BENTRA_CLAIMER_UID
+        value: {{ $v.claimer.uid | quote }}
+      - name: BENTRA_SNAPSHOT_CACHE
+        value: /cache/snapshots
+      # Terraform / OpenTofu versions install into the wiped home, never into the image.
+      - name: TFENV_CONFIG_DIR
+        value: /home/runner/.tfenv
+      - name: TOFUENV_CONFIG_DIR
+        value: /home/runner/.tofuenv
+      {{- with $v.extraEnv }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+    volumeMounts:
+      - name: handoff
+        mountPath: /handoff
+        readOnly: true
+      - name: executor-state
+        mountPath: /executor-state
+      - name: workspace
+        mountPath: /workspace
+      - name: tmp
+        mountPath: /tmp
+      - name: home
+        mountPath: /home/runner
+      - name: cache
+        mountPath: /cache
+      # Shared memory gets its own emptyDir so the wipe after each job reaches it.
+      - name: shm
+        mountPath: /dev/shm
+      {{- with $v.extraVolumeMounts }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+volumes:
+  - name: handoff
+    emptyDir:
+      sizeLimit: 16Mi
+  - name: executor-state
+    emptyDir:
+      sizeLimit: 1Mi
+  - name: claimer-tmp
+    emptyDir:
+      sizeLimit: 64Mi
+  - name: workspace
+    emptyDir:
+      sizeLimit: {{ $v.workspace.size }}
+  - name: tmp
+    emptyDir:
+      sizeLimit: {{ $v.workspace.tmpSize }}
+  - name: home
+    emptyDir:
+      sizeLimit: {{ $v.workspace.homeSize }}
+  - name: shm
+    emptyDir:
+      medium: Memory
+      sizeLimit: 256Mi
+  # Snapshot archives: kept across jobs (re-hashed on every use, so a step can't poison them).
+  - name: cache
+    {{- if $v.workspace.existingClaim }}
+    persistentVolumeClaim:
+      claimName: {{ $v.workspace.existingClaim }}
+    {{- else }}
+    emptyDir:
+      sizeLimit: {{ $v.workspace.cacheSize }}
+    {{- end }}
+  {{- with $v.extraVolumes }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}
