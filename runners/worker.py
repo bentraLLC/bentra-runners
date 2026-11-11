@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 import json
 import os
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -27,6 +28,7 @@ from step_plan import (
     build_step_plan, first_workflow_index,
 )
 from form_values import env_value
+from input_env import input_env_name
 import github_dispatch
 from github_client import GitHubClient, TokenProvider
 from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
@@ -76,6 +78,13 @@ STEP_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
 # Runner credentials that must never be visible to user-authored steps.
 _STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN"}
 _STEP_ENV_DENY_PREFIXES = ("OPENBAO_", "BAO_", "VAULT_")
+
+
+def _write_private(path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    os.fchmod(fd, 0o600)  # an existing file keeps its old mode through O_CREAT
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
 
 
 def child_env_base() -> dict:
@@ -530,9 +539,19 @@ class WorkflowExecutor:
         env['BENTO_EXECUTION_ID'] = str(self.execution_id or '')
         env['BENTO_WORKFLOW_ID'] = str(self.workflow_id or '')
 
-        # Flatten form_data to UPPER_SNAKE_CASE env vars
+        # Flatten form_data to UPPER_SNAKE_CASE env vars, under safe names only
+        refused = []
         for key, value in self.form_data.items():
-            env[key.upper()] = env_value(value)
+            name = input_env_name(key)
+            if name is None:
+                refused.append(str(key))
+                continue
+            env[name] = env_value(value)
+        if refused:
+            self.logger.warning(
+                f"Inputs not exported as env vars (reserved or invalid names): "
+                f"{', '.join(sorted(refused))}; read them from bento_inputs.json"
+            )
 
         # OpenBao secrets override form_data (higher priority)
         for key, value in self.openbao_secrets.items():
@@ -555,28 +574,23 @@ class WorkflowExecutor:
         import json as _json
 
         bento_keys = {k for k in env if k.startswith('BENTO_')}
-        form_keys = {k.upper() for k in self.form_data}
+        form_keys = {name for name in map(input_env_name, self.form_data) if name}
 
-        # bento.env — sourceable bash file
+        # bento.env — sourceable bash file; values single-quoted so sourcing runs nothing
         lines = ['# Bento form inputs']
         for key in sorted(form_keys):
-            value = env.get(key, '')
-            escaped = value.replace('"', '\\"')
-            lines.append(f'{key}="{escaped}"')
+            lines.append(f'{key}={shlex.quote(env.get(key, ""))}')
         lines.append('')
         lines.append('# Bento system')
         for key in sorted(bento_keys):
-            value = env.get(key, '')
-            escaped = value.replace('"', '\\"')
-            lines.append(f'{key}="{escaped}"')
+            lines.append(f'{key}={shlex.quote(env.get(key, ""))}')
         lines.append('')
 
-        env_path = self.workspace_dir / 'bento.env'
-        env_path.write_text('\n'.join(lines))
-
+        # Owner-only: both hold password answers.
+        _write_private(self.workspace_dir / 'bento.env', '\n'.join(lines))
         # bento_inputs.json — normalized form_data as typed JSON
-        json_path = self.workspace_dir / 'bento_inputs.json'
-        json_path.write_text(_json.dumps(self.form_data, indent=2))
+        _write_private(self.workspace_dir / 'bento_inputs.json',
+                       _json.dumps(self.form_data, indent=2))
 
         # bento_variables.json — every variable, "Treat as JSON" ones as real lists/objects.
         # Owner-only: it holds secret values (already in the step env).

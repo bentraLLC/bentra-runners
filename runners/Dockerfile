@@ -91,7 +91,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # Copy application code last (changes most frequently)
-COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py github_dispatch.py github_client.py github_step.py capabilities.py module_expressions.py module_manager.py module_contract.py module_step.py ./
+COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py github_dispatch.py github_client.py github_step.py capabilities.py module_expressions.py module_manager.py module_contract.py module_step.py ./
 
 # Switch to non-root user for security
 USER appuser
