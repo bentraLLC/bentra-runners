@@ -24,6 +24,17 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The runner reports its platform and installed runtimes (`capabilities`) with each health
   report.
 - The image ships Node.js 22 alongside Python.
+- Repository snapshots are encrypted (AES-256-GCM, one key per version). The runner verifies
+  the downloaded file's size and sha256, then decrypts it with the key and AAD Bentra returns
+  from `runs/<job>/snapshot/` for the attempt it holds, and only then extracts. A wrong key,
+  wrong AAD or tampered file stops the job before anything is written.
+- Snapshot cache: verified archives are kept as downloaded (encrypted) in
+  `BENTRA_SNAPSHOT_CACHE` (default `/workspace/snapshots`) and re-hashed on every use; least
+  recently used ones are dropped past `BENTRA_SNAPSHOT_CACHE_BYTES` (default 1 GiB). A repeat
+  of a version skips the download but still asks Bentra for the key.
+- Chart: `workspace.existingClaim` mounts a ReadWriteMany PVC at `/workspace` instead of the
+  emptyDir, so ScaledJob pods (one job each) share the snapshot and module caches;
+  `workspace.snapshotCacheBytes` sets the cache cap.
 
 ### Changed
 - The image is built on `python:3.12-slim` (was 3.11). Workflows that `pip install` packages

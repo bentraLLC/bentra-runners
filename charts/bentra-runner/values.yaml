@@ -50,9 +50,17 @@ resources:
     memory: "2Gi"
     cpu: "2000m"
 
-# Persistent workspace volume per job (emptyDir)
+# /workspace holds the runner's caches (snapshot archives, encrypted as Bentra stores them, at
+# /workspace/snapshots; module packages at /workspace/modules). Jobs run in their own temporary
+# directories. An emptyDir lives as long as the pod, so a Deployment runner reuses its cache
+# across jobs; a ScaledJob pod runs one job, so it only reuses a cache from existingClaim.
 workspace:
   size: "5Gi"
+  # A ReadWriteMany PVC shared by every runner pod in place of the emptyDir (runners lock per
+  # archive, so they can share it safely).
+  existingClaim: ""
+  # Least recently used snapshot archives are dropped past this (bytes; 1 GiB).
+  snapshotCacheBytes: "1073741824"
 
 # Seconds a runner pod gets to finish its job after SIGTERM (rolling update, scale-down,
 # node drain). Empty: config.executionTimeout + config.stepTimeout + 300. Raise it if

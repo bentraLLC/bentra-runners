@@ -61,7 +61,7 @@ def _mock_executor():
 def _run(job, load_workflow_return, log_streaming=False, log_publisher_cls=None):
     runner = WorkflowRunner()
     runner.post_completion = MagicMock()
-    runner.snapshot_client.fetch = MagicMock()
+    runner.snapshot_client.fetch = MagicMock(return_value=False)
     runner.load_workflow = MagicMock(return_value=load_workflow_return)
 
     patches = [
@@ -230,7 +230,7 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
 
         runner = WorkflowRunner()
         runner.post_completion = MagicMock()
-        runner.snapshot_client.fetch = MagicMock()
+        runner.snapshot_client.fetch = MagicMock(return_value=False)
         runner.load_workflow = MagicMock(
             return_value={"steps": [{"name": "Init", "run": "echo hi"}]}
         )
@@ -266,7 +266,7 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
 
         runner = WorkflowRunner()
         runner.post_completion = MagicMock()
-        runner.snapshot_client.fetch = MagicMock()
+        runner.snapshot_client.fetch = MagicMock(return_value=False)
         runner.load_workflow = MagicMock(
             return_value={"steps": [{"name": "Boom", "run": "exit 1"}]}
         )

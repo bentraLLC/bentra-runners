@@ -92,8 +92,13 @@ spec:
             periodSeconds: 5
       volumes:
         - name: workspace
+          {{- if .Values.workspace.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.workspace.existingClaim }}
+          {{- else }}
           emptyDir:
             sizeLimit: {{ .Values.workspace.size }}
+          {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

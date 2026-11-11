@@ -36,7 +36,7 @@ import masking
 import module_step
 from masking import mask, mask_steps
 from module_manager import ModuleManager, default_cache_dir, kill_group
-from snapshot_client import SnapshotClient, SnapshotError
+from snapshot_client import SnapshotClient, SnapshotError, default_cache
 from vcs_credentials_client import VCSCredentialsClient
 
 # Exit codes for ephemeral mode
@@ -978,7 +978,9 @@ class WorkflowRunner:
             session=self._session,
         )
         self.secrets_client = SecretsClient(api_url=BENTRA_API_URL, session=self._session)
-        self.snapshot_client = SnapshotClient(api_url=BENTRA_API_URL, session=self._session)
+        self.snapshot_client = SnapshotClient(
+            api_url=BENTRA_API_URL, session=self._session, cache=default_cache()
+        )
         self._module_manager = None  # built on the first job with module steps
         self._modules = None  # the current job's module steps
         self._modules_dir = None  # where the current job's packages are extracted
@@ -1222,7 +1224,7 @@ class WorkflowRunner:
         snapshot = source.get("snapshot")
         if snapshot:
             try:
-                self.snapshot_client.fetch(
+                cached = self.snapshot_client.fetch(
                     str(job["job_id"]), snapshot["sha256"], snapshot["size"], workspace_dir
                 )
             except (SnapshotError, KeyError, TypeError) as e:
@@ -1232,6 +1234,7 @@ class WorkflowRunner:
                 "snapshot_fetched",
                 version=source.get("version_number"),
                 commit_sha=source.get("commit_sha", ""),
+                cached=cached,
             )
         else:
             error = _write_source_files(workspace_dir, source.get("files") or [])

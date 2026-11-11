@@ -8,14 +8,12 @@ Python, node_modules for Node), never into the runner's interpreter.
 Bentra is asked about every pinned package on every job, cached or not: that request is
 what stops a revoked version.
 """
-import fcntl
 import hashlib
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -24,6 +22,7 @@ import requests
 import yaml
 
 import capabilities
+from archive_cache import locked, sha256_file
 from http_retry import send_with_retry
 from snapshot_client import SnapshotError, extract
 
@@ -110,8 +109,8 @@ class ModuleManager:
         folder = self._cache / sha256
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / ARCHIVE_NAME
-        with _locked(folder):
-            if target.exists() and _sha256(target) == sha256:
+        with locked(folder):
+            if target.exists() and sha256_file(target) == sha256:
                 log(f"Module {lock['name']} {lock['version']}: using the cached package "
                     f"(sha256 {sha256[:12]})")
                 return target
@@ -192,7 +191,7 @@ class ModuleManager:
         if not dependency_file:
             return [executable], {}
         env_dir = self._cache / lock["sha256"] / "env"
-        with _locked(env_dir.parent):
+        with locked(env_dir.parent):
             marker = env_dir.parent / READY_MARKER
             if not marker.exists():
                 shutil.rmtree(env_dir, ignore_errors=True)
@@ -289,26 +288,6 @@ def _read_manifest(package_dir: str, label: str) -> dict:
             "doesn't support. Upgrade the runner."
         )
     return manifest
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 16), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-@contextmanager
-def _locked(folder: Path):
-    """One runner at a time per package (several runners may share the cache volume)."""
-    folder.mkdir(parents=True, exist_ok=True)
-    with open(folder / ".lock", "w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def default_cache_dir() -> str:

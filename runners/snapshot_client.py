@@ -1,18 +1,31 @@
-"""Download a repository workflow's snapshot, check it, and extract it into the workspace.
+"""Download a repository workflow's snapshot, check it, decrypt it and extract it into the
+workspace.
 
-Bentra publishes each version of a repository workflow as a .tar.gz snapshot. The job
-payload carries the snapshot's sha256 and size; Bentra hands out a short-lived download URL
-for the attempt this runner holds. The archive is verified before anything is extracted.
+Bentra publishes each version of a repository workflow as an encrypted .tar.gz snapshot
+(AES-256-GCM, one key per version). The job payload carries the stored file's sha256 and size;
+for the attempt this runner holds, Bentra hands out a short-lived download URL and the key.
+Verified archives are cached encrypted (archive_cache.py), so a repeat of the same version
+skips the download but still needs the key from Bentra.
 """
+import base64
+import binascii
 import hashlib
+import io
+import os
 import posixpath
 import tarfile
-import tempfile
 from urllib.parse import urljoin, urlsplit
 
 import requests
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from archive_cache import ArchiveCache, writable_dir
 from http_retry import send_with_retry
+
+NONCE_BYTES = 12
+DEFAULT_CACHE_DIR = os.environ.get("BENTRA_SNAPSHOT_CACHE", "/workspace/snapshots")
+DEFAULT_CACHE_BYTES = int(os.environ.get("BENTRA_SNAPSHOT_CACHE_BYTES", str(1 << 30)))
 
 
 class SnapshotError(RuntimeError):
@@ -20,18 +33,24 @@ class SnapshotError(RuntimeError):
 
 
 class SnapshotClient:
-    def __init__(self, api_url: str, session: requests.Session):
+    def __init__(self, api_url: str, session: requests.Session, cache: ArchiveCache | None = None):
         self._api_url = api_url.rstrip("/")
         self._session = session
+        self._cache = cache or ArchiveCache(None, 0)
 
-    def fetch(self, job_id: str, sha256: str, size: int, dest_dir: str) -> None:
-        url = self._download_url(job_id)
-        with tempfile.TemporaryFile() as archive:
-            self._download(url, archive, size, sha256)
-            archive.seek(0)
-            extract(archive, dest_dir)
+    def fetch(self, job_id: str, sha256: str, size: int, dest_dir: str) -> bool:
+        """Returns whether the archive came from the cache."""
+        url, key, aad = self._descriptor(job_id)
 
-    def _download_url(self, job_id: str) -> str:
+        def download(path):
+            with open(path, "wb") as out:
+                self._download(url, out, size, sha256)
+
+        sealed, cached = self._cache.read(sha256, download)
+        extract(io.BytesIO(decrypt(key, sealed, aad)), dest_dir)
+        return cached
+
+    def _descriptor(self, job_id: str) -> tuple[str, bytes, str]:
         try:
             resp = send_with_retry(lambda: self._session.get(
                 f"{self._api_url}/api/v1/runner/runs/{job_id}/snapshot/", timeout=15,
@@ -40,14 +59,21 @@ class SnapshotClient:
             raise SnapshotError(f"Bentra could not be reached: {e.__class__.__name__}")
         if resp.status_code != 200:
             raise SnapshotError(f"Bentra refused the snapshot request (HTTP {resp.status_code})")
-        url = resp.json().get("url")
+        body = resp.json()
+        url, key, aad = body.get("url"), body.get("key"), body.get("aad")
         if not isinstance(url, str) or not url:
             raise SnapshotError("Bentra returned no usable snapshot URL")
-        # A path is on Bentra itself (filesystem store); a full URL is the storage service.
+        # A path is on Bentra itself (download through Bentra); a full URL is the storage
+        # service.
         url = urljoin(self._api_url + "/", url)
         if urlsplit(url).scheme not in ("https", "http"):
             raise SnapshotError("Bentra returned no usable snapshot URL")
-        return url
+        if not isinstance(key, str) or not isinstance(aad, str) or not aad:
+            raise SnapshotError("Bentra returned no key for the snapshot")
+        try:
+            return url, base64.b64decode(key, validate=True), aad
+        except (binascii.Error, ValueError):
+            raise SnapshotError("Bentra returned no key for the snapshot")
 
     def _download(self, url: str, dest, size: int, sha256: str) -> None:
         # The runner token only ever goes to Bentra; any other host (a storage SAS URL) gets a
@@ -72,6 +98,19 @@ class SnapshotClient:
     def _same_origin(self, url: str) -> bool:
         ours, theirs = urlsplit(self._api_url), urlsplit(url)
         return (ours.scheme, ours.netloc) == (theirs.scheme, theirs.netloc)
+
+
+def decrypt(key: bytes, sealed: bytes, aad: str) -> bytes:
+    if len(sealed) <= NONCE_BYTES:
+        raise SnapshotError("The snapshot is truncated")
+    try:
+        return AESGCM(key).decrypt(sealed[:NONCE_BYTES], sealed[NONCE_BYTES:], aad.encode())
+    except (InvalidTag, ValueError):
+        raise SnapshotError("The snapshot couldn't be decrypted; nothing was extracted")
+
+
+def default_cache() -> ArchiveCache:
+    return ArchiveCache(writable_dir(DEFAULT_CACHE_DIR, "Snapshot"), DEFAULT_CACHE_BYTES)
 
 
 def extract(archive, dest_dir: str) -> None:

@@ -29,7 +29,7 @@ class ProcessJobHarness(unittest.TestCase):
         self.executor = _mock_executor()
         self.runner = WorkflowRunner()
         self.runner.post_completion = MagicMock()
-        self.runner.snapshot_client.fetch = MagicMock()
+        self.runner.snapshot_client.fetch = MagicMock(return_value=False)
         self.workflow = {"steps": [{"name": "Init", "run": "echo hi"}]}
         self.runner.load_workflow = MagicMock(side_effect=lambda *_a: self.workflow)
         self.secrets = MagicMock(return_value={})
