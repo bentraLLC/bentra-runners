@@ -315,3 +315,27 @@ class PasswordMaskingTests(ProcessJobHarness):
         self.executor.execute_step.side_effect = lambda *a, **k: seen.append(masking.active()) or _step_result("Init")
         self.run_job(job)
         self.assertIn("hunter22", seen[0])
+
+
+class AttemptTokenTests(ProcessJobHarness):
+    """Every call about the job carries the claim's attempt token (Bentra audit H1)."""
+
+    def test_token_is_sent_during_the_job_and_dropped_after(self):
+        seen = {}
+        self.secrets.side_effect = lambda *a, **k: seen.setdefault(
+            "secrets", self.runner._session.headers.get("X-Attempt-Token")) and {}
+        self.runner.post_completion.side_effect = lambda *a: seen.setdefault(
+            "complete", self.runner._session.headers.get("X-Attempt-Token"))
+        job = _build_job()
+        job["attempt_token"] = "tok-123"
+        with patch("worker.LogPublisher") as publisher_cls:
+            publisher_cls.return_value = self.publisher
+            with (
+                patch("worker.LOG_STREAMING_ENABLED", True),
+                patch("worker.WorkflowExecutor", return_value=self.executor),
+                patch.object(self.runner.secrets_client, "fetch_run_secrets", self.secrets),
+            ):
+                self.runner.process_job(job)
+        self.assertEqual(seen, {"secrets": "tok-123", "complete": "tok-123"})
+        self.assertEqual(publisher_cls.call_args.kwargs["headers"]["X-Attempt-Token"], "tok-123")
+        self.assertNotIn("X-Attempt-Token", self.runner._session.headers)

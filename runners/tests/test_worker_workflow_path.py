@@ -295,6 +295,7 @@ class StepEnvironmentScrubTests(unittest.TestCase):
             "os.environ",
             {
                 "BENTRA_RUNNER_TOKEN": "rnr_secret",
+                "BENTRA_PREFETCHED_JOB": '{"attempt_token": "t"}',
                 "BENTRA_API_URL": "http://bento:8000",
                 "OPENBAO_TOKEN": "s.abc",
                 "BAO_ADDR": "http://bao",

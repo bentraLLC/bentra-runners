@@ -76,7 +76,7 @@ DEFAULT_WORKFLOW_FILE_PATH = "workflow.yml"
 STEP_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
 
 # Runner credentials that must never be visible to user-authored steps.
-_STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN"}
+_STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN", "BENTRA_PREFETCHED_JOB"}
 _STEP_ENV_DENY_PREFIXES = ("OPENBAO_", "BAO_", "VAULT_")
 
 
@@ -98,6 +98,7 @@ def child_env_base() -> dict:
 __version__ = os.getenv("RUNNER_VERSION", "dev")
 
 VARIABLES_FILE = "bento_variables.json"
+ATTEMPT_TOKEN_HEADER = "X-Attempt-Token"
 STEP_OUTPUTS_FILE = "bento_step_outputs.json"
 
 RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
@@ -1088,6 +1089,9 @@ class WorkflowRunner:
             "workflow_metadata": {}
         }
 
+        # Bentra serves a job's secrets, code and log stream only to the runner that claimed
+        # it: every call about it, heartbeat included, carries the claim's attempt token.
+        self._session.headers[ATTEMPT_TOKEN_HEADER] = str(job.get("attempt_token") or "")
         try:
             job_id = job["job_id"]
             logger.info(f"Processing job: {job_id}")
@@ -1224,6 +1228,7 @@ class WorkflowRunner:
                 logger.error(f"Failed to post completion: {e}")
             finally:
                 masking.clear_active()
+                self._session.headers.pop(ATTEMPT_TOKEN_HEADER, None)
 
     # -- process_job helpers ---------------------------------------------------
 
