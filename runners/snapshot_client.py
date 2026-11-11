@@ -33,6 +33,15 @@ class SnapshotError(RuntimeError):
     pass
 
 
+def _server_reason(resp) -> str:
+    """Bentra's own explanation, when it gave one (e.g. a version that predates encryption)."""
+    try:
+        error = resp.json().get("error")
+    except (ValueError, AttributeError):
+        return ""
+    return f": {str(error)[:300]}" if error else ""
+
+
 class SnapshotClient:
     def __init__(self, api_url: str, session: requests.Session, cache: ArchiveCache | None = None):
         self._api_url = api_url.rstrip("/")
@@ -59,7 +68,10 @@ class SnapshotClient:
         except requests.RequestException as e:
             raise SnapshotError(f"Bentra could not be reached: {e.__class__.__name__}")
         if resp.status_code != 200:
-            raise SnapshotError(f"Bentra refused the snapshot request (HTTP {resp.status_code})")
+            raise SnapshotError(
+                f"Bentra refused the snapshot request (HTTP {resp.status_code})"
+                + _server_reason(resp)
+            )
         body = resp.json()
         url, key, aad = body.get("url"), body.get("key"), body.get("aad")
         if not isinstance(url, str) or not url:

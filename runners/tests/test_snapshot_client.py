@@ -210,3 +210,17 @@ def test_empty_cache_size_means_the_default(monkeypatch):
     finally:
         monkeypatch.delenv("BENTRA_SNAPSHOT_CACHE_BYTES")
         importlib.reload(snapshot_client)
+
+
+def test_a_refusal_carries_bentras_reason():
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from snapshot_client import SnapshotClient, SnapshotError
+
+    resp = MagicMock(status_code=409)
+    resp.json.return_value = {"ok": False, "error": "This version predates snapshot encryption."}
+    client = SnapshotClient("https://bentra.test", MagicMock(get=MagicMock(return_value=resp)))
+    with pytest.raises(SnapshotError, match="HTTP 409.*predates snapshot encryption"):
+        client._descriptor("job-1")

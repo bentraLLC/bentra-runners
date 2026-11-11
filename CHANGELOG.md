@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-11-11
+
+### Fixed
+- `helm upgrade --reuse-values` from a chart before 0.17 failed ("nil pointer evaluating
+  interface {}.uid"): the pod template now defaults `claimer.uid`, `claimer.resources`,
+  `executor.uid` and the new `workspace` sizes itself.
+- A refused snapshot request reports Bentra's reason (e.g. a version that predates
+  snapshot encryption), not just the HTTP status.
+- The claimer no longer logs that the snapshot cache is off (it never downloads one).
+
 ## [0.17.0] - 2026-11-11
 
 ### Security

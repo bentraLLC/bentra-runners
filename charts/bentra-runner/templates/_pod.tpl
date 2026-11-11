@@ -9,6 +9,12 @@ Call with (dict "root" $ "once" bool).
 {{- $root := .root -}}
 {{- $v := $root.Values -}}
 {{- $once := .once -}}
+{{- /* Defaults here too: `helm upgrade --reuse-values` from a chart before 0.17 keeps the old
+values, without the keys below. */ -}}
+{{- $claimer := $v.claimer | default dict -}}
+{{- $claimerUid := $claimer.uid | default 1000 -}}
+{{- $executorUid := ($v.executor | default dict).uid | default 1001 -}}
+{{- $claimerResources := $claimer.resources | default (dict "requests" (dict "memory" "64Mi" "cpu" "50m") "limits" (dict "memory" "256Mi" "cpu" "250m")) -}}
 serviceAccountName: {{ include "bentra-runner.serviceAccountName" $root }}
 terminationGracePeriodSeconds: {{ include "bentra-runner.terminationGracePeriodSeconds" $root }}
 # Steps never need the Kubernetes API; a token here would be readable by them.
@@ -36,7 +42,7 @@ affinity:
 {{- end }}
 securityContext:
   runAsNonRoot: true
-  fsGroup: {{ $v.claimer.uid }}
+  fsGroup: {{ $claimerUid }}
   seccompProfile:
     type: RuntimeDefault
 containers:
@@ -45,23 +51,26 @@ containers:
     imagePullPolicy: {{ $v.image.pullPolicy }}
     command: ["python3", "/app/worker.py", "--claimer"{{ if $once }}, "--once"{{ end }}]
     securityContext:
-      runAsUser: {{ $v.claimer.uid }}
-      runAsGroup: {{ $v.claimer.uid }}
+      runAsUser: {{ $claimerUid }}
+      runAsGroup: {{ $claimerUid }}
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
       capabilities:
         drop: ["ALL"]
     resources:
-      {{- toYaml $v.claimer.resources | nindent 6 }}
+      {{- toYaml $claimerResources | nindent 6 }}
     envFrom:
       - configMapRef:
           name: {{ include "bentra-runner.fullname" $root }}-config
       - secretRef:
           name: {{ include "bentra-runner.fullname" $root }}-secrets
-    {{- with $v.extraEnv }}
     env:
+      # The claimer never downloads a snapshot; point the cache at its own tmp.
+      - name: BENTRA_SNAPSHOT_CACHE
+        value: /tmp/snapshots
+      {{- with $v.extraEnv }}
       {{- toYaml . | nindent 6 }}
-    {{- end }}
+      {{- end }}
     volumeMounts:
       - name: handoff
         mountPath: /handoff
@@ -93,8 +102,8 @@ containers:
     imagePullPolicy: {{ $v.image.pullPolicy }}
     command: ["python3", "/app/worker.py", "--executor"{{ if $once }}, "--once"{{ end }}]
     securityContext:
-      runAsUser: {{ $v.executor.uid }}
-      runAsGroup: {{ $v.executor.uid }}
+      runAsUser: {{ $executorUid }}
+      runAsGroup: {{ $executorUid }}
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
       capabilities:
@@ -111,7 +120,7 @@ containers:
       - name: TMPDIR
         value: /tmp
       - name: BENTRA_CLAIMER_UID
-        value: {{ $v.claimer.uid | quote }}
+        value: {{ $claimerUid | quote }}
       - name: BENTRA_SNAPSHOT_CACHE
         value: /cache/snapshots
       # Terraform / OpenTofu versions install into the wiped home, never into the image.
@@ -157,10 +166,10 @@ volumes:
       sizeLimit: {{ $v.workspace.size }}
   - name: tmp
     emptyDir:
-      sizeLimit: {{ $v.workspace.tmpSize }}
+      sizeLimit: {{ $v.workspace.tmpSize | default "2Gi" }}
   - name: home
     emptyDir:
-      sizeLimit: {{ $v.workspace.homeSize }}
+      sizeLimit: {{ $v.workspace.homeSize | default "2Gi" }}
   - name: shm
     emptyDir:
       medium: Memory
@@ -172,7 +181,7 @@ volumes:
       claimName: {{ $v.workspace.existingClaim }}
     {{- else }}
     emptyDir:
-      sizeLimit: {{ $v.workspace.cacheSize }}
+      sizeLimit: {{ $v.workspace.cacheSize | default "5Gi" }}
     {{- end }}
   {{- with $v.extraVolumes }}
   {{- toYaml . | nindent 2 }}
