@@ -53,6 +53,10 @@ spec:
             image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
             imagePullPolicy: {{ .Values.image.pullPolicy }}
             command: ["python3", "/app/worker.py"]
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
             resources:
               {{- toYaml .Values.resources | nindent 14 }}
             envFrom:

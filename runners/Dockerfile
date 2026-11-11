@@ -3,7 +3,7 @@
 # Executes infrastructure and deployment workflows in isolated containers
 
 # Stage 1: Base system dependencies
-FROM python:3.11-slim AS base
+FROM python:3.12-slim AS base
 
 # Install core system tools required for workflow execution. Upgrade the base image's own
 # packages first: Debian security fixes (e.g. zlib1g) often land before a new python:slim tag.
@@ -21,6 +21,13 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends \
 # Workflow steps pip-install their requirements.txt, so pip stays; keep it and its build
 # tooling current (the base image's setuptools/wheel carry known CVEs).
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel
+
+# Node.js LTS for module actions written in JavaScript (docs: runners/modules). Copied from
+# the official image rather than added as an apt source.
+COPY --from=node:22-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 # Stage 2: Install kubectl
 FROM base AS kubectl
@@ -81,7 +88,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # Copy application code last (changes most frequently)
-COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py form_values.py github_dispatch.py github_client.py github_step.py ./
+COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py form_values.py github_dispatch.py github_client.py github_step.py capabilities.py module_expressions.py module_manager.py module_contract.py module_step.py ./
 
 # Switch to non-root user for security
 USER appuser

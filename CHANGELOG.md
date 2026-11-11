@@ -7,6 +7,32 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Module steps: a workflow step with `module: {name, version, action, connection, inputs}`
+  runs one action of a published Bentra module. Before any step runs, a "Prepare modules"
+  step asks Bentra about every package the workflow version pins (a revoked version stops the
+  run there), downloads it, verifies its size and sha256, and checks its runtime is installed.
+  Packages are cached by digest in `BENTRA_MODULE_CACHE` (default `/workspace/modules`) and
+  re-hashed on every use; Python and Node dependencies are installed once per digest into
+  their own directory, never into the runner's interpreter.
+- Action contract (`module_contract` 1): one process per action, inputs, outputs, connection
+  and context as JSON files named in `BENTRA_INPUT_FILE`, `BENTRA_OUTPUT_FILE`,
+  `BENTRA_CONNECTION_FILE` and `BENTRA_CONTEXT_FILE`. The connection file is mode 0600 and
+  removed when the action exits; an action's environment is an allowlist, not the runner's.
+- `${{ steps.<id>.outputs.<name> }}`, `${{ inputs.<field> }}` and `${{ vars.<NAME> }}` in a
+  module step's inputs. Bash steps read earlier module outputs from `$BENTRA_STEP_OUTPUTS`.
+- The runner reports its platform and installed runtimes (`capabilities`) with each health
+  report.
+- The image ships Node.js 22 alongside Python.
+
+### Changed
+- The image is built on `python:3.12-slim` (was 3.11). Workflows that `pip install` packages
+  without 3.12 wheels need updating.
+- A step that times out now stops every process it started (its whole process group), not
+  only the shell.
+- Helm chart: the runner container drops all Linux capabilities and disallows privilege
+  escalation.
+
 ## [0.13.2] - 2026-11-09
 
 The first published 0.13 release: 0.13.0 and 0.13.1 failed the image scan and were never

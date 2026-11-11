@@ -7,6 +7,7 @@ their manifests exist, then one entry per ``workflow.yml`` step.
 from pathlib import Path
 
 import github_dispatch
+import module_step
 
 SETUP_STEP_NAME = "Set up job"
 KIND_SETUP = "setup"
@@ -14,6 +15,7 @@ KIND_DEPENDENCY = "dependency"
 KIND_WORKFLOW = "workflow"
 KIND_OUTPUTS = "outputs"
 KIND_GITHUB_DISPATCH = "github_dispatch"
+KIND_MODULE = module_step.KIND
 PUBLISH_DATASETS_STEP_NAME = "Publish datasets"
 UNNAMED_STEP = "Unnamed step"
 
@@ -42,8 +44,17 @@ def build_step_plan(workflow: dict, workspace_dir: str, publish_datasets: bool =
     plan = [_planned(0, SETUP_STEP_NAME, KIND_SETUP)]
     for name in dependency_step_names(workspace_dir):
         plan.append(_planned(len(plan), name, KIND_DEPENDENCY))
-    for step in workflow.get("steps") or []:
-        if not isinstance(step, dict):
+    steps = [step for step in workflow.get("steps") or [] if isinstance(step, dict)]
+    if module_step.uses_modules(steps):
+        plan.append(_planned(len(plan), module_step.PREPARE_STEP_NAME, KIND_DEPENDENCY))
+    for step in steps:
+        if module_step.is_module_step(step):
+            plan.append({
+                **_planned(len(plan), step.get("name") or UNNAMED_STEP, KIND_MODULE,
+                           command=module_step.describe(step),
+                           continue_on_error=step.get("continue_on_error", False)),
+                "module": module_step.plan_info(step),
+            })
             continue
         dispatch = github_dispatch.is_dispatch_step(step)
         plan.append(

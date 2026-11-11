@@ -31,8 +31,11 @@ import github_dispatch
 from github_client import GitHubClient, TokenProvider
 from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
 from control_plane_health import ConnectivityTracker
+import capabilities
 import masking
+import module_step
 from masking import mask, mask_steps
+from module_manager import ModuleManager, default_cache_dir, kill_group
 from snapshot_client import SnapshotClient, SnapshotError
 from vcs_credentials_client import VCSCredentialsClient
 
@@ -86,6 +89,7 @@ def child_env_base() -> dict:
 __version__ = os.getenv("RUNNER_VERSION", "dev")
 
 VARIABLES_FILE = "bento_variables.json"
+STEP_OUTPUTS_FILE = "bento_step_outputs.json"
 
 RUNNER_INSTANCE_ID = os.environ.get("HOSTNAME", socket.gethostname())
 RUNNER_NAME: str = os.environ.get("BENTRA_RUNNER_NAME", "") or RUNNER_INSTANCE_ID
@@ -120,6 +124,7 @@ def _report_health(status: str, mode: str = "continuous", job_id: str | None = N
                 "instance_id": RUNNER_INSTANCE_ID,
                 "runner_name": RUNNER_NAME,
                 "runner_labels": RUNNER_LABELS,
+                "capabilities": capabilities.detect(),
                 "version": __version__,
                 "mode": mode,
                 "status": status,
@@ -508,6 +513,7 @@ class WorkflowExecutor:
         self.log_publisher = log_publisher
         self.datasets_dir = None  # set by process_job when the workflow declares datasets
         self.inputs_dir = None  # set by process_job when the workflow reads other jobs' datasets
+        self.step_outputs = None  # step id -> outputs of earlier module steps, when any
 
         # Initialize structured logger with execution context
         self.logger = StructuredLogger(
@@ -539,6 +545,8 @@ class WorkflowExecutor:
             env['BENTRA_INPUTS'] = self.inputs_dir
         if self.variables:
             env['BENTRA_VARIABLES'] = str(self.workspace_dir / VARIABLES_FILE)
+        if self.step_outputs is not None:
+            env['BENTRA_STEP_OUTPUTS'] = str(self.workspace_dir / STEP_OUTPUTS_FILE)
 
         return env
 
@@ -577,6 +585,14 @@ class WorkflowExecutor:
             fd = os.open(variables_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, 'w') as f:
                 _json.dump(self.variables, f, indent=2)
+
+        # bento_step_outputs.json: what earlier module steps returned, keyed by step id.
+        # Owner-only: an output can be a secret.
+        if self.step_outputs is not None:
+            outputs_path = self.workspace_dir / STEP_OUTPUTS_FILE
+            fd = os.open(outputs_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                _json.dump(self.step_outputs, f, indent=2)
 
     def setup_workflow_tools(self):
         """Setup tool versions specified in workflow YAML"""
@@ -749,6 +765,7 @@ class WorkflowExecutor:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
         )
 
         stdout_lines, stderr_lines = [], []
@@ -779,7 +796,7 @@ class WorkflowExecutor:
             process.wait(timeout=step_timeout)
             timed_out = False
         except subprocess.TimeoutExpired:
-            process.kill()
+            kill_group(process)
             timed_out = True
         stdout_thread.join(timeout=5)
         stderr_thread.join(timeout=5)
@@ -962,6 +979,9 @@ class WorkflowRunner:
         )
         self.secrets_client = SecretsClient(api_url=BENTRA_API_URL, session=self._session)
         self.snapshot_client = SnapshotClient(api_url=BENTRA_API_URL, session=self._session)
+        self._module_manager = None  # built on the first job with module steps
+        self._modules = None  # the current job's module steps
+        self._modules_dir = None  # where the current job's packages are extracted
 
     @staticmethod
     def _sanitize_secret(value, secret):
@@ -1028,6 +1048,8 @@ class WorkflowRunner:
         datasets_dir = None
         inputs_dir = None
         self._declared_inputs = []
+        self._modules = None
+        self._modules_dir = None
         masking.clear_active()
         log_publisher = None
         heartbeat = None
@@ -1126,6 +1148,9 @@ class WorkflowRunner:
                 result["error"] = "Dependency installation failed"
                 result["status"] = "failed"
                 result["failed_step_index"] = _last_index(dependency_steps)
+            elif not self._prepare_modules(executor, workflow, plan, job, workspace_dir,
+                                           log_publisher, result):
+                pass  # the failed "Prepare modules" step is already in the result
             else:
                 self._run_workflow_steps(executor, workflow["steps"], first_index, log_publisher, result, job=job)
                 if declarations and result["status"] == "success":
@@ -1163,7 +1188,7 @@ class WorkflowRunner:
             if log_publisher is not None:
                 self._close_log_stream(log_publisher, result)
 
-            for scratch in (datasets_dir, inputs_dir):
+            for scratch in (datasets_dir, inputs_dir, self._modules_dir):
                 if scratch and os.path.exists(scratch):
                     shutil.rmtree(scratch, ignore_errors=True)
 
@@ -1247,6 +1272,12 @@ class WorkflowRunner:
         if dispatch_error:
             _fail(result, f"Invalid workflow YAML format: {dispatch_error}")
             return None
+        module_error = module_step.validate_steps(
+            [step for step in workflow["steps"] if isinstance(step, dict)], job.get("modules")
+        )
+        if module_error:
+            _fail(result, f"Invalid workflow YAML format: {module_error}")
+            return None
         plan = build_step_plan(
             workflow, run_dir or workspace_dir, publish_datasets=bool(declarations)
         )
@@ -1292,6 +1323,72 @@ class WorkflowRunner:
             result["status"] = "failed"
             result["error"] = f"Publishing datasets failed: {error}"
             result["failed_step_index"] = index
+
+    def _prepare_modules(self, executor, workflow, plan, job, workspace_dir, log_publisher,
+                         result) -> bool:
+        """The "Prepare modules" step: fetch, verify and ready every module package the
+        workflow version pins, before any workflow step runs. True when there are no
+        module steps or all packages are ready."""
+        self._modules = None
+        steps = [step for step in workflow["steps"] if isinstance(step, dict)]
+        if not module_step.uses_modules(steps):
+            return True
+        name = module_step.PREPARE_STEP_NAME
+        index = next(step["index"] for step in plan if step["name"] == name)
+        started = datetime.now(timezone.utc).isoformat()
+        _publish_event(log_publisher, _step_start_event(index, name, KIND_DEPENDENCY))
+        messages = []
+
+        def log(message):
+            messages.append(message)
+            logger.info(message)
+            if log_publisher is not None:
+                log_publisher.publish_line(name, "stdout", message, step_index=index)
+
+        if self._module_manager is None:
+            self._module_manager = ModuleManager(
+                BENTRA_API_URL, self._session, default_cache_dir())
+        # Beside the workspace, not inside it: steps must not be able to edit a package.
+        self._modules_dir = tempfile.mkdtemp(prefix="modules_")
+        modules = module_step.ModuleSteps(self._module_manager, job, self._modules_dir)
+        error = modules.prepare(log)
+        status = "failed" if error else "success"
+        result["steps"].append({
+            "name": name, "index": index, "status": status, "stdout": "\n".join(messages),
+            "stderr": error, "started_at": started,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        _publish_event(log_publisher, _step_end_event(index, status))
+        if error:
+            if log_publisher is not None:
+                log_publisher.publish_line(name, "stderr", error, step_index=index)
+            result["status"] = "failed"
+            result["error"] = error
+            result["failed_step_index"] = index
+            return False
+        self._modules = modules
+        executor.step_outputs = modules.outputs
+        return True
+
+    def _execute_module_step(self, executor, step, index, remaining, log_publisher, job):
+        """Run one module action (validated at plan time, package ready)."""
+        name = step.get("name") or "Unnamed step"
+        _publish_event(log_publisher, _step_start_event(index, name, module_step.KIND))
+
+        def publish_line(stream, text):
+            (logger.info if stream == "stdout" else logger.warning)(f"[{name}] {text}")
+            if log_publisher is not None:
+                log_publisher.publish_line(name, stream, text, step_index=index)
+
+        step_result = self._modules.execute(
+            step, index, min(STEP_TIMEOUT, max(1.0, remaining)), _job_form_data(job),
+            executor.variables, publish_line,
+        )
+        _publish_event(log_publisher, {
+            **_step_end_event(index, step_result["status"], exit_code=step_result["exit_code"]),
+            "outputs": step_result["outputs"],
+        })
+        return step_result
 
     def _finish_setup(self, executor, job_id, log_publisher, result):
         """Tool versions + run secrets close out the "Set up job" step."""
@@ -1341,10 +1438,16 @@ class WorkflowRunner:
                 return
 
             step_name = step.get("name") or "Unnamed step"
-            if github_dispatch.is_dispatch_step(step):
+            special = github_dispatch.is_dispatch_step(step) or module_step.is_module_step(step)
+            if special:
                 executed_steps_count += 1
                 remaining = overall_timeout - (time.time() - start_time)
-                step_result = self._execute_dispatch_step(step, index, job or {}, remaining, log_publisher)
+                if module_step.is_module_step(step):
+                    step_result = self._execute_module_step(
+                        executor, step, index, remaining, log_publisher, job or {})
+                else:
+                    step_result = self._execute_dispatch_step(
+                        step, index, job or {}, remaining, log_publisher)
                 result["steps"].append(step_result)
                 if step_result["status"] == "success":
                     continue
