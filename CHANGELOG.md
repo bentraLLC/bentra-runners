@@ -7,6 +7,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-11-11
+
+### Security
+- Every call about a job (log stream, completion, secrets, snapshot, modules, connections,
+  datasets, connector token, heartbeat) sends the claim's `attempt_token` as
+  `X-Attempt-Token`. Bentra serves an attempt only to the runner that claimed it, so a pool
+  token alone no longer reaches another runner's or a finished job's secrets. Needs Bentra
+  with `RUNNER_MIN_VERSION` 0.16.0; older runners get 426 there.
+
 ### Fixed
 - Upgrading with `helm upgrade --reuse-values` (the documented upgrade) from a release before
   0.14 left `BENTRA_SNAPSHOT_CACHE_BYTES` empty, and the runner exited at start. The chart now
