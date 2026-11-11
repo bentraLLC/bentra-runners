@@ -7,6 +7,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-10
+
 ### Added
 - Module steps: a workflow step with `module: {name, version, action, connection, inputs}`
   runs one action of a published Bentra module. Before any step runs, a "Prepare modules"
