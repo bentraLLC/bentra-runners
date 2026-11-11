@@ -25,7 +25,8 @@ from http_retry import send_with_retry
 
 NONCE_BYTES = 12
 DEFAULT_CACHE_DIR = os.environ.get("BENTRA_SNAPSHOT_CACHE", "/workspace/snapshots")
-DEFAULT_CACHE_BYTES = int(os.environ.get("BENTRA_SNAPSHOT_CACHE_BYTES", str(1 << 30)))
+# Empty means unset: a chart upgraded with --reuse-values from before 0.14 renders "".
+DEFAULT_CACHE_BYTES = int(os.environ.get("BENTRA_SNAPSHOT_CACHE_BYTES") or 1 << 30)
 
 
 class SnapshotError(RuntimeError):

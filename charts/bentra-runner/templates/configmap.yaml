@@ -14,7 +14,7 @@ data:
   LOG_BATCH_SIZE: {{ .Values.config.logBatchSize | quote }}
   LOG_BATCH_FLUSH_INTERVAL: {{ .Values.config.logBatchFlushInterval | quote }}
   BENTRA_TLS_VERIFY: {{ .Values.config.tlsVerify | quote }}
-  BENTRA_SNAPSHOT_CACHE_BYTES: {{ .Values.workspace.snapshotCacheBytes | quote }}
+  BENTRA_SNAPSHOT_CACHE_BYTES: {{ .Values.workspace.snapshotCacheBytes | default "1073741824" | quote }}
   {{- if .Values.pushgateway.url }}
   PUSHGATEWAY_URL: {{ .Values.pushgateway.url | quote }}
   {{- end }}

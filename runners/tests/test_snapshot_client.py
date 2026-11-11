@@ -197,3 +197,16 @@ class ExtractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_empty_cache_size_means_the_default(monkeypatch):
+    import importlib
+
+    import snapshot_client
+
+    monkeypatch.setenv("BENTRA_SNAPSHOT_CACHE_BYTES", "")
+    try:
+        assert importlib.reload(snapshot_client).DEFAULT_CACHE_BYTES == 1 << 30
+    finally:
+        monkeypatch.delenv("BENTRA_SNAPSHOT_CACHE_BYTES")
+        importlib.reload(snapshot_client)

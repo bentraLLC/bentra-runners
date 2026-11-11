@@ -7,6 +7,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Upgrading with `helm upgrade --reuse-values` (the documented upgrade) from a release before
+  0.14 left `BENTRA_SNAPSHOT_CACHE_BYTES` empty, and the runner exited at start. The chart now
+  falls back to the default size and the runner treats an empty value as unset.
+
 ## [0.15.0] - 2026-11-11
 
 ### Security
