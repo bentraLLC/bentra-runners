@@ -86,8 +86,8 @@ def response(status=200, body=b"", payload=None):
 class FakeBentra:
     """A session answering the module endpoints from one package."""
 
-    def __init__(self, content: bytes, lock: dict, connection=None):
-        self.content, self.lock, self.connection = content, lock, connection
+    def __init__(self, content: bytes, lock: dict):
+        self.content, self.lock = content, lock
         self.info_status, self.info_error = 200, ""
         self.requests = []
         self.headers = {}
@@ -103,10 +103,6 @@ class FakeBentra:
             return response(payload={"ok": True, "sha256": self.lock["sha256"],
                                      "size": self.lock["size"],
                                      "url": f"/api/v1/runner/runs/{JOB}/modules/x/archive/"})
-        if "/connections/" in url:
-            if self.connection is None:
-                return response(404, payload={"ok": False, "error": "No such connection."})
-            return response(payload={"ok": True, **self.connection})
         return response(404)
 
 
@@ -114,10 +110,7 @@ class FakeBentra:
 def demo(tmp_path):
     content = package({"module.yaml": MANIFEST, "actions/greet.sh": GREET})
     lock = lock_for(content)
-    bentra = FakeBentra(content, lock, connection={
-        "fields": {"token": "connection-secret-value", "base_url": "https://x"},
-        "secret_fields": ["token"],
-    })
+    bentra = FakeBentra(content, lock)
     manager = ModuleManager(API, bentra, cache_dir=str(tmp_path / "cache"))
     return bentra, manager, lock, tmp_path
 
@@ -298,10 +291,10 @@ def prepared_module(tmp_path, script: str, manifest: str = MANIFEST) -> Prepared
                           yaml.safe_load(manifest), ("bash",))
 
 
-def run(module, inputs=None, connection=None, timeout=30, lines=None):
+def run(module, inputs=None, auth=None, timeout=30, lines=None):
     collected = lines if lines is not None else []
     return module_contract.run_action(
-        module, module.action("greet"), inputs or {"name": "ada"}, connection,
+        module, module.action("greet"), inputs or {"name": "ada"}, auth,
         {"run_id": "r1"}, timeout, lambda stream, text: collected.append((stream, text)))
 
 
@@ -324,24 +317,26 @@ def test_environment_is_an_allowlist(tmp_path, monkeypatch):
     assert "BENTRA_RUNNER_TOKEN" not in names and "AWS_SECRET_ACCESS_KEY" not in names
     assert {"BENTRA_INPUT_FILE", "BENTRA_OUTPUT_FILE", "BENTRA_CONTEXT_FILE",
             "BENTRA_MODULE_DIR", "PATH", "HOME"} <= names
-    assert "BENTRA_CONNECTION_FILE" not in names  # no connection was given
+    assert "BENTRA_AUTH_FILE" not in names  # the step passed no auth
 
 
-def test_connection_travels_only_in_a_private_file_that_is_removed(tmp_path):
+def test_auth_travels_only_in_a_private_file_that_is_removed(tmp_path):
     script = (
         # GNU stat first: on Linux `stat -f` succeeds and prints filesystem details.
-        'stat -c %a "$BENTRA_CONNECTION_FILE" 2>/dev/null || stat -f %Lp "$BENTRA_CONNECTION_FILE"\n'
-        'echo "path=$BENTRA_CONNECTION_FILE"\n'
-        'env | grep -c connection-secret-value || true\n'
+        'stat -c %a "$BENTRA_AUTH_FILE" 2>/dev/null || stat -f %Lp "$BENTRA_AUTH_FILE"\n'
+        'echo "path=$BENTRA_AUTH_FILE"\n'
+        'env | grep -c auth-secret-value || true\n'
+        'cat "$BENTRA_AUTH_FILE"; echo\n'
         'printf \'{"greeting": "ok"}\' > "$BENTRA_OUTPUT_FILE"\n'
     )
     lines = []
     outcome = run(prepared_module(tmp_path, script),
-                  connection={"token": "connection-secret-value"}, lines=lines)
+                  auth={"type": "token", "token": "auth-secret-value"}, lines=lines)
     assert outcome.status == "success", outcome.error
     printed = [text for _, text in lines]
     assert printed[0] == "600"
     assert printed[2] == "0"  # not in the environment
+    assert json.loads(printed[3]) == {"type": "token", "token": "auth-secret-value"}
     path = printed[1].removeprefix("path=")
     assert not os.path.exists(path) and not os.path.exists(os.path.dirname(path))
 
@@ -390,8 +385,10 @@ def test_input_validation():
 # -- step glue ----------------------------------------------------------------------
 
 STEP = {"id": "hello", "name": "Greet", "module": {
-    "name": "demo", "version": "1.0.0", "action": "greet", "connection": "demo-prod",
+    "name": "demo", "version": "1.0.0", "action": "greet",
+    "auth": {"type": "token", "token": "${{ vars.DEMO_TOKEN }}"},
     "inputs": {"name": "${{ inputs.who }}"}}}
+VARIABLES = {"DEMO_TOKEN": "auth-secret-value"}
 
 
 def test_plan_has_a_prepare_step_and_module_entries():
@@ -401,8 +398,7 @@ def test_plan_has_a_prepare_step_and_module_entries():
         ("Set up job", "setup"), ("Prepare modules", "dependency"),
         ("Echo", "workflow"), ("Greet", "module")]
     assert plan[3]["command"] == "demo@1.0.0 greet"
-    assert plan[3]["module"] == {"name": "demo", "version": "1.0.0", "action": "greet",
-                                 "connection": "demo-prod"}
+    assert plan[3]["module"] == {"name": "demo", "version": "1.0.0", "action": "greet"}
     assert step_plan.first_workflow_index(plan) == 2
     bash_only = step_plan.build_step_plan({"steps": [{"name": "Echo", "run": "echo"}]}, "/x")
     assert [s["name"] for s in bash_only] == ["Set up job", "Echo"]
@@ -415,6 +411,8 @@ def test_steps_must_be_pinned_by_the_job():
     assert "either module or run" in module_step.validate_steps([{**STEP, "run": "x"}], locks)
     broken = {"name": "x", "module": {"name": "demo", "version": "1.0.0"}}
     assert "module.action is required" in module_step.validate_steps([broken], locks)
+    bad_auth = {**STEP, "module": {**STEP["module"], "auth": "token"}}
+    assert "module.auth must be a mapping" in module_step.validate_steps([bad_auth], locks)
 
 
 def test_timeout_precedence():
@@ -432,16 +430,16 @@ def test_step_runs_masks_secrets_and_passes_outputs_on(demo):
     steps = module_step.ModuleSteps(manager, job, str(tmp_path / "pkgs"))
     assert steps.prepare(lambda message: None) == ""
     lines = []
-    result = steps.execute(STEP, 2, 60, {"who": "ada"}, {},
+    result = steps.execute(STEP, 2, 60, {"who": "ada"}, VARIABLES,
                            lambda stream, text: lines.append((stream, text)))
     assert result["status"] == "success", result["stderr"]
     assert steps.outputs == {"hello": {"greeting": "hello ada",
                                        "token": "issued-secret-value"}}
-    # The connection secret and the output marked x-bentra-secret are now masked.
-    assert masking.mask("connection-secret-value issued-secret-value", masking.active()) \
+    # The step's auth value and the output marked x-bentra-secret are now masked.
+    assert masking.mask("auth-secret-value issued-secret-value", masking.active()) \
         == "*** ***"
     assert result["outputs"] == {"greeting": "hello ada", "token": "***"}
-    assert any("/connections/demo-prod/" in url for url in bentra.requests)
+    assert not any("/connections/" in url for url in bentra.requests)  # nothing fetched
 
     follow_up = {"name": "Again", "module": {
         "name": "demo", "version": "1.0.0", "action": "greet",
@@ -455,12 +453,16 @@ def test_step_failures_are_reported_not_raised(demo):
     job = {"job_id": JOB, "modules": [lock]}
     steps = module_step.ModuleSteps(manager, job, str(tmp_path / "pkgs"))
     steps.prepare(lambda message: None)
-    missing_input = steps.execute(STEP, 2, 60, {}, {}, lambda *_: None)
+    missing_input = steps.execute(STEP, 2, 60, {}, VARIABLES, lambda *_: None)
     assert missing_input["status"] == "failed"
     assert "inputs.who" in missing_input["stderr"]
-    bentra.connection = None
-    no_connection = steps.execute(STEP, 2, 60, {"who": "ada"}, {}, lambda *_: None)
-    assert "No such connection" in no_connection["stderr"]
+    no_auth = steps.execute(STEP, 2, 60, {"who": "ada"}, {}, lambda *_: None)
+    assert no_auth["status"] == "failed"
+    assert "auth: ${{ vars.DEMO_TOKEN }} has no value" in no_auth["stderr"]
+    from_outputs = {**STEP, "module": {**STEP["module"], "auth": {
+        "type": "token", "token": "${{ steps.hello.outputs.token }}"}}}
+    assert "has no value" in steps.execute(from_outputs, 2, 60, {"who": "ada"}, {},
+                                           lambda *_: None)["stderr"]
     unknown = {"name": "x", "module": {"name": "demo", "version": "1.0.0", "action": "nope"}}
     assert "has no action 'nope'" in steps.execute(unknown, 2, 60, {}, {},
                                                     lambda *_: None)["stderr"]
@@ -493,7 +495,7 @@ def harness(demo):
     case = ProcessJobHarness("run_job")
     case.setUp()
     case.runner._module_manager = manager
-    case.executor.variables = {}
+    case.runner.secrets_client.variables = dict(VARIABLES)
     case.executor.execute_step.return_value = _step_result("Echo")
     case.workflow = {"steps": [{"name": "Echo", "run": "echo hi"}, STEP]}
     job = {**_build_job(), "modules": [lock], "form_data": {"who": "ada"}}
@@ -542,7 +544,7 @@ def test_unpinned_module_step_is_rejected_at_plan_time(harness):
 
 def test_failing_action_fails_the_run(harness):
     case, job, bentra = harness
-    bentra.connection = None
+    case.runner.secrets_client.variables = {}  # the step's auth variable is missing
     posted = case.run_job(job)
     assert posted["status"] == "failed"
     assert posted["failed_step_index"] == 3

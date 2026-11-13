@@ -1,10 +1,11 @@
 """Run one module action: the language-agnostic contract between Bentra and module code
 (module_contract 1, docs/RUNNER_PROTOCOL.md in the bento repo).
 
-The action is one process. It reads its inputs, connection and context from JSON files
-named in its environment and writes a JSON object of outputs. Credentials only ever travel
-in the connection file (mode 0600, deleted when the process exits): never in argv, the
-environment or the inputs. The environment is an allowlist, not the runner's own.
+The action is one process. It reads its inputs, auth and context from JSON files named in
+its environment and writes a JSON object of outputs. Credentials only ever travel in the
+auth file ($BENTRA_AUTH_FILE: {"type": ..., <fields>}, mode 0600, deleted when the process
+exits), filled from the calling step's ``module.auth``: never in argv, the environment or
+the inputs. The environment is an allowlist, not the runner's own.
 
 This does not sandbox the action. It runs as the runner's user with the runner's network.
 """
@@ -45,13 +46,13 @@ class ActionResult:
     error: str = ""
 
 
-def run_action(module, action: dict, inputs: dict, connection: dict | None, context: dict,
+def run_action(module, action: dict, inputs: dict, auth: dict | None, context: dict,
                timeout: float, on_line, step_outputs: dict | None = None) -> ActionResult:
     """Execute ``action`` of a prepared module. ``on_line(stream, text)`` gets each line the
     action prints. Never raises for a failing action; the result says what happened."""
     scratch = tempfile.mkdtemp(prefix="bentra_action_")
     try:
-        paths = _write_files(scratch, inputs, connection, context, step_outputs or {})
+        paths = _write_files(scratch, inputs, auth, context, step_outputs or {})
         env = _environment(module, scratch, paths)
         command = [*module.command, module.entrypoint(action)]
         exit_code, timed_out = _run(command, scratch, env, timeout, on_line)
@@ -79,7 +80,7 @@ def secret_output_values(action: dict, outputs: dict) -> list[str]:
     ]
 
 
-def _write_files(scratch, inputs, connection, context, step_outputs) -> dict:
+def _write_files(scratch, inputs, auth, context, step_outputs) -> dict:
     os.makedirs(os.path.join(scratch, "tmp"), mode=0o700)
     paths = {
         "input": os.path.join(scratch, "input.json"),
@@ -90,9 +91,9 @@ def _write_files(scratch, inputs, connection, context, step_outputs) -> dict:
     _write_private(paths["input"], inputs)
     _write_private(paths["context"], context)
     _write_private(paths["steps"], step_outputs)
-    if connection is not None:
-        paths["connection"] = os.path.join(scratch, "connection.json")
-        _write_private(paths["connection"], connection)
+    if auth is not None:
+        paths["auth"] = os.path.join(scratch, "auth.json")
+        _write_private(paths["auth"], auth)
     return paths
 
 
@@ -115,8 +116,8 @@ def _environment(module, scratch: str, paths: dict) -> dict:
         "BENTRA_MODULE_DIR": module.package_dir,
         "BENTRA_TEMP_DIR": os.path.join(scratch, "tmp"),
     })
-    if "connection" in paths:
-        env["BENTRA_CONNECTION_FILE"] = paths["connection"]
+    if "auth" in paths:
+        env["BENTRA_AUTH_FILE"] = paths["auth"]
     return env
 
 

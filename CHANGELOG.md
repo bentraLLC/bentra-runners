@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-11-12
+
+### Changed
+- **Breaking:** module connections are gone. A module step passes its credentials in
+  `module.auth` (`type` plus that method's fields, from `${{ vars.NAME }}` or
+  `${{ inputs.field }}`); the runner resolves them against the run's own variables and
+  inputs, masks every value, and writes them to `$BENTRA_AUTH_FILE` (mode 0600, removed when
+  the action exits). `BENTRA_CONNECTION_FILE` and the `runs/<job>/connections/<name>/`
+  fetch are removed. Needs Bento with module auth (its `RUNNER_MIN_VERSION` is 0.18.0).
+
 ## [0.17.1] - 2026-11-11
 
 ### Fixed

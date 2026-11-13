@@ -85,14 +85,6 @@ class ModuleManager:
         return PreparedModule(lock["name"], lock["version"], lock["sha256"], package_dir,
                               manifest, tuple(command), env)
 
-    def connection(self, job_id: str, name: str, module_name: str) -> dict:
-        """{"fields", "secret_fields"} for a connection a step names. Raises ModuleError."""
-        url = f"{self._api_url}/api/v1/runner/runs/{job_id}/connections/{name}/"
-        body = self._get_json(url, f"connection '{name}'", params={"module": module_name})
-        if not isinstance(body.get("fields"), dict):
-            raise ModuleError(f"Bentra returned no values for connection '{name}'.")
-        return body
-
     # -- package ---------------------------------------------------------------------
 
     def _archive(self, job_id: str, lock: dict, log) -> Path:

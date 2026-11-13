@@ -3,16 +3,20 @@
     - id: workspace
       name: Create workspace
       module:
-        name: terraform-cloud
+        name: example-module
         version: "1.2.0"
         action: create_workspace
-        connection: terraform-production
+        auth:                          # one of the methods its module.yaml accepts
+          type: token
+          token: ${{ vars.TF_TOKEN }}
         inputs:
           name: ${{ inputs.workspace_name }}
 
 Bentra validated the step when the workflow version was cut and pinned the package
 (the job's ``modules``). Here the step is checked against those pins, the packages are
-prepared before any step runs, and each action runs through module_contract.
+prepared before any step runs, and each action runs through module_contract. The step's
+``auth`` resolves against the run's inputs and variables (never step outputs), every value
+is masked, and the action reads it from $BENTRA_AUTH_FILE.
 """
 import logging
 from datetime import datetime, timezone
@@ -48,7 +52,7 @@ def describe(step: dict) -> str:
 
 def plan_info(step: dict) -> dict:
     spec = step.get(STEP_KEY) or {}
-    return {key: spec[key] for key in ("name", "version", "action", "connection")
+    return {key: spec[key] for key in ("name", "version", "action")
             if isinstance(spec.get(key), str)}
 
 
@@ -69,6 +73,9 @@ def validate_steps(steps, locks) -> str:
                 return f"{where}: module.{key} is required"
         if not isinstance(spec.get("inputs", {}), dict):
             return f"{where}: module.inputs must be a mapping"
+        auth = spec.get("auth")
+        if auth is not None and not (isinstance(auth, dict) and isinstance(auth.get("type"), str)):
+            return f"{where}: module.auth must be a mapping with a type"
         if (spec["name"], spec["version"]) not in pinned:
             return (f"{where}: {spec['name']} {spec['version']} is not pinned by this "
                     "workflow version")
@@ -86,6 +93,17 @@ def step_timeout(step: dict, action: dict, manifest: dict, ceiling: float) -> fl
         wanted = action.get("timeout_seconds") or (manifest.get("defaults") or {}).get(
             "timeout_seconds") or ceiling
     return max(1.0, min(float(wanted), float(ceiling)))
+
+
+def resolve_auth(spec, inputs_context: dict, variables: dict) -> dict | None:
+    """The step's ``auth`` with its expressions resolved, every value masked from here on.
+    None when the step passes no auth."""
+    if spec is None:
+        return None
+    resolved = module_expressions.resolve(spec, {"inputs": inputs_context, "vars": variables})
+    masking.add_active(str(value) for key, value in resolved.items()
+                       if key != "type" and value not in (None, ""))
+    return resolved
 
 
 class ModuleSteps:
@@ -153,20 +171,12 @@ class ModuleSteps:
         problem = module_contract.validate_inputs(action, inputs)
         if problem:
             return problem
-        connection = None
-        if spec.get("connection"):
-            try:
-                fetched = self._manager.connection(
-                    str(self._job["job_id"]), spec["connection"], spec["name"])
-            except ModuleError as exc:
-                return str(exc)
-            connection = fetched["fields"]
-            masking.add_active(
-                str(connection[field]) for field in fetched.get("secret_fields") or []
-                if connection.get(field) not in (None, "")
-            )
+        try:
+            auth = resolve_auth(spec.get("auth"), inputs_context, variables)
+        except module_expressions.ExpressionError as exc:
+            return f"auth: {exc}"
         outcome = module_contract.run_action(
-            module, action, inputs, connection, self._context(step, spec, index),
+            module, action, inputs, auth, self._context(step, spec, index),
             step_timeout(step, action, module.manifest, ceiling), on_line,
             step_outputs=self.outputs,
         )
