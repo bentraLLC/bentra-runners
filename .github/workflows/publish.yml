@@ -62,6 +62,10 @@ jobs:
             # edge — main branch only
             type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
 
+      - name: Build date (refreshes the image's OS packages once a day)
+        id: date
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       # Scan before anything is pushed: a local amd64 build of the same Dockerfile.
       - name: Build for scanning
         uses: docker/build-push-action@v7
@@ -72,6 +76,7 @@ jobs:
           tags: runner:scan
           build-args: |
             RUNNER_VERSION=${{ steps.meta.outputs.version }}
+            APT_REFRESH=${{ steps.date.outputs.day }}
           cache-from: type=gha
 
       # Pinned by commit: the action's tags were hijacked in March 2026.
@@ -131,6 +136,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             RUNNER_VERSION=${{ steps.meta.outputs.version }}
+            APT_REFRESH=${{ steps.date.outputs.day }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha

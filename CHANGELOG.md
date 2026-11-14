@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-11-13
+
+### Fixed
+- The image build reused a cached OS package layer, so `apt-get upgrade` missed fixes
+  released after the layer was first built and the publish scan failed (0.19.0 was never
+  published). The layer is now rebuilt at least once a day.
+
 ## [0.19.0] - 2026-11-13
 
 ### Added

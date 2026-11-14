@@ -7,7 +7,10 @@ FROM python:3.12-slim AS base
 
 # Install core system tools required for workflow execution. Upgrade the base image's own
 # packages first: Debian security fixes (e.g. zlib1g) often land before a new python:slim tag.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+# APT_REFRESH (the build date, set by publish.yml) keeps a cached copy of this layer from
+# outliving a day, so the upgrade actually picks up new fixes.
+ARG APT_REFRESH=unset
+RUN echo "apt refresh: ${APT_REFRESH}" && apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
     git \
     curl \
