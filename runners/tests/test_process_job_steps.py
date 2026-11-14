@@ -504,6 +504,95 @@ class AttemptTokenTests(ProcessJobHarness):
         self.assertNotIn("X-Attempt-Token", self.runner._session.headers)
 
 
+class FailureHandlerTests(ProcessJobHarness):
+    def run_steps(self, steps, results):
+        """``results``: step name -> status for the steps that fail; the rest succeed."""
+        self.workflow = {"steps": steps}
+        self.executor.execute_step.side_effect = lambda name, command, **kwargs: _step_result(
+            name, results.get(name, "success"),
+            continue_on_error=bool(kwargs["step_config"].get("continue_on_error")))
+        posted = self.run_job()
+        return posted, [call.args[0] for call in self.executor.execute_step.call_args_list]
+
+    STEPS = [
+        {"name": "Lock", "run": "l"},
+        {"id": "apply", "name": "Apply", "run": "a"},
+        {"name": "Verify", "run": "v"},
+        {"name": "Only in prod", "if": "inputs.environment == 'production'", "run": "p"},
+        {"name": "After a success", "if": "steps.apply.outcome == 'success'", "run": "s"},
+        {"name": "Roll back", "if": "steps.apply.outcome == 'failure'", "run": "r"},
+        {"name": "Notify", "if": "failure()", "run": "n"},
+        {"name": "Release lock", "if": "always()", "run": "u"},
+    ]
+
+    def test_after_a_failure_only_failure_handlers_run(self):
+        posted, ran = self.run_steps(self.STEPS, {"Apply": "failed"})
+
+        self.assertEqual(ran, ["Lock", "Apply", "Roll back", "Notify", "Release lock"])
+        self.assertEqual(posted["status"], "failed")
+        self.assertIn("Apply", posted["error"])
+        self.assertEqual(posted["failed_step_index"], 2)
+
+    def test_without_a_failure_handlers_are_skipped_and_always_runs(self):
+        posted, ran = self.run_steps(self.STEPS, {})
+
+        self.assertEqual(ran, ["Lock", "Apply", "Verify", "After a success", "Release lock"])
+        self.assertEqual(posted["status"], "success")
+        skipped = {e["index"]: e["decision"] for e in self.events("step_end")
+                   if e["status"] == "skipped"}
+        self.assertEqual(skipped[7]["values"], {"failure()": False})
+
+    def test_failure_decision_names_the_step_that_failed(self):
+        self.run_steps(self.STEPS, {"Apply": "failed"})
+
+        decisions = {call.args[0]: call.kwargs.get("decision")
+                     for call in self.executor.execute_step.call_args_list}
+        self.assertEqual(decisions["Notify"]["values"],
+                         {"failure()": True, "failed step": "Apply"})
+        self.assertEqual(decisions["Roll back"]["values"], {"steps.apply.outcome": "failure"})
+
+    def test_steps_not_reached_get_no_events(self):
+        self.run_steps(self.STEPS, {"Apply": "failed"})
+
+        reported = {e["index"] for e in self.events("step_end")}
+        self.assertNotIn(3, reported)  # Verify
+        self.assertNotIn(4, reported)  # Only in prod: its condition isn't about a failure
+
+    def test_a_failing_handler_does_not_stop_the_other_handlers(self):
+        posted, ran = self.run_steps(self.STEPS, {"Apply": "failed", "Roll back": "failed"})
+
+        self.assertEqual(ran[-2:], ["Notify", "Release lock"])
+        self.assertIn("Apply", posted["error"])  # the first failure is the one reported
+
+    def test_continue_on_error_is_not_a_failure_for_handlers(self):
+        steps = [
+            {"id": "lint", "name": "Lint", "run": "l", "continue_on_error": True},
+            {"name": "Next", "run": "n"},
+            {"name": "Notify", "if": "failure()", "run": "x"},
+            {"name": "Lint failed", "if": "steps.lint.outcome == 'failure'", "run": "y"},
+        ]
+        posted, ran = self.run_steps(steps, {"Lint": "failed"})
+
+        self.assertEqual(ran, ["Lint", "Next", "Lint failed"])
+        self.assertEqual(posted["status"], "failed")
+
+    def test_a_timeout_ends_the_run_at_once(self):
+        posted, ran = self.run_steps(self.STEPS, {"Apply": "timeout"})
+
+        self.assertEqual(ran, ["Lock", "Apply"])
+        self.assertEqual(posted["status"], "timeout")
+
+    def test_a_skipped_step_reads_as_skipped_after_a_failure(self):
+        steps = [
+            {"name": "Break", "run": "b"},
+            {"id": "deploy", "name": "Deploy", "run": "d"},
+            {"name": "Report", "if": "always() && steps.deploy.outcome == 'skipped'", "run": "r"},
+        ]
+        _posted, ran = self.run_steps(steps, {"Break": "failed"})
+
+        self.assertEqual(ran, ["Break", "Report"])
+
+
 class ConditionalWorkflowEndToEndTests(unittest.TestCase):
     """A real workflow.yml through process_job with real bash steps; only the HTTP edges
     (log publisher, secrets, completion) are replaced."""
@@ -528,6 +617,18 @@ steps:
   - name: Production only
     if: ${{ inputs.environment == 'production' }}
     run: echo production
+  - id: breaks
+    name: Breaks in canary
+    if: inputs.environment == 'canary'
+    run: exit 7
+  - name: Never after a failure
+    run: echo unreachable
+  - name: Roll back
+    if: steps.breaks.outcome == 'failure'
+    run: echo rolled back
+  - name: Clean up
+    if: always()
+    run: echo cleaned
 """
 
     def run_job(self, environment):
@@ -571,3 +672,22 @@ steps:
         self.assertEqual(posted["status"], "success", posted.get("error"))
         self.assertEqual(ends[4]["status"], "success")
         self.assertIs(ends[4]["decision"]["result"], True)
+
+    def test_a_real_failure_runs_only_the_handlers(self):
+        posted, ends = self.run_job("canary")
+
+        self.assertEqual(posted["status"], "failed")
+        self.assertIn("Breaks in canary", posted["error"])
+        self.assertEqual((ends[5]["status"], ends[5]["exit_code"]), ("failed", 7))
+        self.assertNotIn(6, ends)  # Never after a failure: no events, Bentra marks it skipped
+        self.assertEqual(ends[7]["status"], "success")
+        self.assertEqual(ends[7]["decision"]["values"], {"steps.breaks.outcome": "failure"})
+        self.assertEqual(ends[8]["status"], "success")
+
+    def test_cleanup_runs_on_the_clean_path_too(self):
+        posted, ends = self.run_job("staging")
+
+        self.assertEqual(posted["status"], "success", posted.get("error"))
+        self.assertEqual([ends[i]["status"] for i in (5, 6, 7, 8)],
+                         ["skipped", "success", "skipped", "success"])
+

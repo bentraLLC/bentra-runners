@@ -119,7 +119,7 @@ def test_evaluation_errors(expression, message):
     "steps.lookup.result == 'x'", "steps.lookup.outputs == null", "vars.A.B == 1",
     "unknown(inputs.count)", "contains(inputs.regions)", "inputs.count > 3 inputs.enabled",
     "inputs.count + 1 > 3", "${{ inputs.count > 3", "inputs..count > 3",
-    "success()", "failure()", "always()",
+    "success(1)", "failure('apply')", "always(true)", "cancelled()",
     "x" * 1001,
 ])
 def test_syntax_errors(expression):
@@ -161,3 +161,49 @@ def test_step_references_lists_the_step_ids_an_expression_reads():
 
 def test_a_step_that_did_not_run_reads_as_null():
     assert result("steps.other.outputs.x == null", {"steps": {}}) is True
+
+
+FAILED = {**CONTEXT, "failed": True, "failed_step": "Apply"}
+
+
+@pytest.mark.parametrize("expression, clean, after_failure", [
+    ("success()", True, False),
+    ("failure()", False, True),
+    ("always()", True, True),
+    ("!failure()", True, False),
+    ("failure() && inputs.environment == 'production'", False, True),
+    ("always() && inputs.count > 100", False, False),
+    ("success() || inputs.count > 3", True, True),
+])
+def test_status_functions(expression, clean, after_failure):
+    assert result(expression) is clean
+    assert result(expression, FAILED) is after_failure
+
+
+def test_failure_records_which_step_failed():
+    decision = conditions.evaluate("failure()", FAILED)
+    assert decision["values"] == {"failure()": True, "failed step": "Apply"}
+    assert conditions.evaluate("failure()", CONTEXT)["values"] == {"failure()": False}
+    assert conditions.evaluate("always()", FAILED)["values"] == {"always()": True}
+
+
+@pytest.mark.parametrize("expression, expected", [
+    ("failure()", True),
+    ("always()", True),
+    ("always() && inputs.count > 3", True),
+    ("!failure()", True),
+    ("steps.apply.outcome == 'failure'", True),
+    ("'failure' == steps.apply.conclusion", True),
+    ("inputs.environment == 'production' && (steps.apply.outcome == 'failure')", True),
+    ("contains(inputs.regions, 'x') || steps.apply.outcome == 'failure'", True),
+    ("success()", False),
+    ("steps.apply.outcome == 'success'", False),
+    ("steps.apply.outcome != 'failure'", False),
+    ("steps.apply.outputs.state == 'failure'", False),
+    ("inputs.result == 'failure'", False),
+    ("inputs.environment == 'production'", False),
+    ("true", False),
+])
+def test_runs_after_failure(expression, expected):
+    assert conditions.runs_after_failure(conditions.parse(expression)) is expected
+

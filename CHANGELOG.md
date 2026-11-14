@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-11-14
+
+### Added
+- **Failure handlers.** After a step fails (without `continue_on_error`) the run no longer
+  stops at once: later steps are skipped unless their `if:` asks about the failure, and the
+  run is still reported failed. A condition asks about a failure when it uses `failure()` or
+  `always()`, or compares a step's `outcome` or `conclusion` to `'failure'`
+  (`if: steps.apply.outcome == 'failure'`). `success()` is also available. Steps that are
+  not reached get no events; Bentra marks them skipped when the run completes. The decision
+  of a `failure()` step names the step that failed. A timeout still ends the run at once, and
+  a failing handler does not stop the handlers after it.
+
+### Changed
+- A failed step with `continue_on_error` does not count as a failure for `failure()`: the
+  run carries on as before and `steps.<id>.outcome` reads `failure`.
+
 ## [0.19.1] - 2026-11-13
 
 ### Fixed

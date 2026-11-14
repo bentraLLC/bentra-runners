@@ -1015,6 +1015,16 @@ def _condition_problem(steps) -> str:
     return ""
 
 
+def _runs_after_failure(step: dict) -> bool:
+    """A step whose condition asks about a failure (checked valid at plan time)."""
+    if "if" not in step:
+        return False
+    try:
+        return conditions.runs_after_failure(conditions.parse(step["if"]))
+    except conditions.ConditionError:
+        return True  # let _decide report it as that step's failure
+
+
 def _decision_argument(decision) -> dict:
     return {} if decision is None else {"decision": decision}
 
@@ -1540,13 +1550,16 @@ class WorkflowRunner:
 
     def _run_workflow_steps(self, executor, steps, first_index, log_publisher, result, job=None):
         """Execute workflow.yml steps in order. A step with ``if:`` runs only when the
-        condition is true. Fail-fast unless a failed step declares continue_on_error; the
-        run is still reported failed."""
+        condition is true. Once a step fails (without continue_on_error), later steps are
+        skipped unless their condition asks about the failure: failure(), always(), or a
+        step's outcome compared to 'failure'. The run is still reported failed. A timeout
+        ends the run at once."""
         job = job or {}
         overall_timeout = executor.timeout
         start_time = time.time()
         handled_steps_count = 0
-        run_failed_by = None
+        run_failed_by = None  # first failure the run reports: (message, index, status)
+        failed_step = None  # name of the step that stopped the normal path
         executor.step_outputs = self._outputs
 
         for offset, step in enumerate(_dict_steps(steps)):
@@ -1557,7 +1570,10 @@ class WorkflowRunner:
                 return
 
             step_name = step.get("name") or "Unnamed step"
-            decision = self._decide(step, executor, job)
+            if failed_step is not None and not _runs_after_failure(step):
+                self._record_status(step, "skipped")
+                continue  # not reached: Bentra marks it skipped when the run completes
+            decision = self._decide(step, executor, job, failed_step)
             remaining = overall_timeout - (time.time() - start_time)
             if decision is not None and "error" in decision:
                 step_result = self._condition_failed(step_name, index, decision, log_publisher)
@@ -1593,14 +1609,17 @@ class WorkflowRunner:
             if step_result["status"] == "success":
                 continue
             failure = f"Step '{step_name}' {step_result['status']}"
-            if continues and step_result["status"] != "timeout":
+            if step_result["status"] == "timeout":
+                result["error"] = failure
+                result["status"] = "timeout"
+                result["failed_step_index"] = index
+                return
+            run_failed_by = run_failed_by or (failure, index)
+            if continues:
                 logger.warning(f"{failure} (continue_on_error)")
-                run_failed_by = run_failed_by or (failure, index)
-                continue
-            result["error"] = failure
-            result["status"] = step_result["status"]
-            result["failed_step_index"] = index
-            return
+            elif failed_step is None:
+                logger.error(f"{failure}; only steps that handle a failure run from here")
+                failed_step = step_name
 
         if handled_steps_count == 0:
             _fail(result, f"Workflow contains no executable steps (`run` or `{github_dispatch.STEP_KEY}`)")
@@ -1610,7 +1629,7 @@ class WorkflowRunner:
         else:
             result["status"] = "success"
 
-    def _decide(self, step, executor, job):
+    def _decide(self, step, executor, job, failed_step=None):
         """The step's ``if:`` decision: ``{expression, result, values}``, or with ``error``
         when it can't be decided. None when the step has no condition. Masked: it is sent
         to Bentra and shown on the run page."""
@@ -1626,6 +1645,8 @@ class WorkflowRunner:
             },
             "secret_inputs": set(job.get("secret_fields") or ()),
             "secret_vars": self.secrets_client.secret_names,
+            "failed": failed_step is not None,
+            "failed_step": failed_step,
         }
         try:
             decision = conditions.evaluate(step["if"], context)

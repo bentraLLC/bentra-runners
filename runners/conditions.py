@@ -9,6 +9,11 @@
     references  inputs.<field>   vars.<NAME>
                 steps.<id>.outputs.<key>[.<key> | [n]]   steps.<id>.outcome | conclusion
     functions   contains(a, b)  startsWith(a, b)  endsWith(a, b)
+                success()  failure()  always()
+
+After a step fails, later steps are skipped unless their condition asks about the failure:
+it uses failure() or always(), or compares a step's outcome or conclusion to 'failure'
+(``runs_after_failure``).
 
 Stricter than GitHub: the result must be true or false, values are never converted
 ('3' == 3 is false), text compares case-sensitively and < > need numbers. A reference with
@@ -32,7 +37,9 @@ TOKEN = re.compile(r"""
     | (?P<name>[A-Za-z_][A-Za-z0-9_-]*)
 """, re.VERBOSE)
 COMPARISONS = ("==", "!=", "<", "<=", ">", ">=")
-FUNCTIONS = {"contains": 2, "startsWith": 2, "endsWith": 2}
+FUNCTIONS = {"contains": 2, "startsWith": 2, "endsWith": 2,
+             "success": 0, "failure": 0, "always": 0}
+STATUS_FUNCTIONS = ("success", "failure", "always")
 STEP_FIELDS = ("outcome", "conclusion")
 KEYWORDS = {"true": True, "false": False, "null": None}
 
@@ -167,7 +174,9 @@ class _Parser:
                 arguments.append(self.expression(depth + 1))
             self._expect(")")
         if len(arguments) != FUNCTIONS[name]:
-            raise ConditionError(f"{name}() takes {FUNCTIONS[name]} values.")
+            raise ConditionError(
+                f"{name}() takes {FUNCTIONS[name]} values." if FUNCTIONS[name]
+                else f"{name}() takes no values.")
         return ("call", name, arguments)
 
     def _reference(self, root):
@@ -229,6 +238,32 @@ def step_references(node) -> set:
                          if isinstance(child, tuple)))
 
 
+def runs_after_failure(node) -> bool:
+    """Whether a step with this condition is still considered once an earlier step has
+    failed: it uses failure() or always(), or compares a step's outcome or conclusion to
+    'failure'. Any other condition means "when everything so far went well"."""
+    kind = node[0]
+    if kind == "call":
+        return node[1] in ("failure", "always") or any(
+            runs_after_failure(argument) for argument in node[2])
+    if kind == "compare":
+        if node[1] == "==" and _asks_about_failure(node[2], node[3]):
+            return True
+        return runs_after_failure(node[2]) or runs_after_failure(node[3])
+    if kind in ("and", "or"):
+        return runs_after_failure(node[1]) or runs_after_failure(node[2])
+    return kind == "not" and runs_after_failure(node[1])
+
+
+def _asks_about_failure(left, right) -> bool:
+    def is_result(node):
+        return (node[0] == "ref" and node[1][0] == "steps" and len(node[1]) == 3
+                and node[1][2] in STEP_FIELDS)
+    def is_failure(node):
+        return node == ("literal", "failure")
+    return (is_result(left) and is_failure(right)) or (is_result(right) and is_failure(left))
+
+
 # -- evaluation -------------------------------------------------------------------------
 
 def evaluate(expression, context: dict) -> dict:
@@ -260,6 +295,8 @@ def _evaluate(node, context, values):
     if kind == "compare":
         return _compare(node[1], _evaluate(node[2], context, values),
                         _evaluate(node[3], context, values))
+    if node[1] in STATUS_FUNCTIONS:
+        return _status(node[1], context, values)
     return _call(node[1], [_evaluate(argument, context, values) for argument in node[2]])
 
 
@@ -290,6 +327,16 @@ def _compare(operator, left, right) -> bool:
             f"{operator} compares numbers; got {_describe(left)} and {_describe(right)}.")
     return {"<": left < right, "<=": left <= right,
             ">": left > right, ">=": left >= right}[operator]
+
+
+def _status(name, context, values) -> bool:
+    """success(): nothing has failed. failure(): an earlier step failed. always(): true."""
+    failed = bool(context.get("failed"))
+    result = {"success": not failed, "failure": failed, "always": True}[name]
+    values[f"{name}()"] = result
+    if name == "failure" and failed and context.get("failed_step"):
+        values["failed step"] = context["failed_step"]
+    return result
 
 
 def _call(name, arguments) -> bool:
