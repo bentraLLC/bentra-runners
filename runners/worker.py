@@ -33,9 +33,11 @@ import github_dispatch
 from github_client import GitHubClient, TokenProvider
 from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
 from control_plane_health import ConnectivityTracker
+import approval_step
 import capabilities
 import conditions
 import masking
+import module_expressions
 import module_step
 import step_outputs
 from masking import mask, mask_steps
@@ -1130,6 +1132,8 @@ class WorkflowRunner:
             "completed_at": result["completed_at"],
             "runner_version": __version__,
         }
+        if result.get("paused"):
+            payload["paused"] = masking.mask_value(result["paused"], secrets)
         url = f"{BENTRA_API_URL}/api/v1/runner/runs/{job_id}/complete/"
         # Completion is idempotent server-side, so network errors and 5xx (e.g. a deploy)
         # are retried with backoff; a lost completion would leave the run stuck "running".
@@ -1298,7 +1302,8 @@ class WorkflowRunner:
                 result["completed_at"] = datetime.now(timezone.utc).isoformat()
 
             # Track job outcome for ephemeral mode
-            self.last_job_success = result["status"] == "success"
+            # A run that stopped for approval did its part: not a failed job.
+            self.last_job_success = result["status"] in ("success", "paused")
 
             if log_publisher is not None:
                 self._close_log_stream(log_publisher, result)
@@ -1394,6 +1399,11 @@ class WorkflowRunner:
         )
         if module_error:
             _fail(result, f"Invalid workflow YAML format: {module_error}")
+            return None
+        approval_error = approval_step.validate_steps(
+            [step for step in workflow["steps"] if isinstance(step, dict)])
+        if approval_error:
+            _fail(result, f"Invalid workflow YAML format: {approval_error}")
             return None
         condition_error = _condition_problem(
             [step for step in workflow["steps"] if isinstance(step, dict)])
@@ -1561,6 +1571,10 @@ class WorkflowRunner:
         run_failed_by = None  # first failure the run reports: (message, index, status)
         failed_step = None  # name of the step that stopped the normal path
         executor.step_outputs = self._outputs
+        # An approved run continues at the step it stopped at (approval_step.py).
+        resume = job.get("resume") if isinstance(job.get("resume"), dict) else None
+        resume_at = resume.get("step_index") if resume else None
+        done_before = approval_step.restore(resume) if resume else {}
 
         for offset, step in enumerate(_dict_steps(steps)):
             index = first_index + offset
@@ -1570,6 +1584,13 @@ class WorkflowRunner:
                 return
 
             step_name = step.get("name") or "Unnamed step"
+            if resume_at is not None and index < resume_at:
+                # Done before the pause, in another workspace: take its result and outputs.
+                handled_steps_count += 1
+                earlier = self._restore_step(step, done_before.get(index))
+                if earlier == "failed":
+                    run_failed_by = run_failed_by or (f"Step '{step_name}' failed", index)
+                continue
             if failed_step is not None and not _runs_after_failure(step):
                 self._record_status(step, "skipped")
                 continue  # not reached: Bentra marks it skipped when the run completes
@@ -1584,6 +1605,11 @@ class WorkflowRunner:
                 _publish_event(log_publisher, _step_end_event(index, "skipped", decision=decision))
                 self._record_status(step, "skipped")
                 continue
+            elif (approval_step.needs_approval(step) and failed_step is None
+                  and index != resume_at):
+                handled_steps_count += 1
+                self._pause_for_approval(step, step_name, index, executor, job, result)
+                return
             elif module_step.is_module_step(step):
                 step_result = self._execute_module_step(
                     executor, step, index, remaining, log_publisher, job,
@@ -1621,6 +1647,8 @@ class WorkflowRunner:
                 logger.error(f"{failure}; only steps that handle a failure run from here")
                 failed_step = step_name
 
+        if result["status"] == "paused":
+            return
         if handled_steps_count == 0:
             _fail(result, f"Workflow contains no executable steps (`run` or `{github_dispatch.STEP_KEY}`)")
         elif run_failed_by is not None:
@@ -1628,6 +1656,33 @@ class WorkflowRunner:
             result["status"] = "failed"
         else:
             result["status"] = "success"
+
+    def _pause_for_approval(self, step, step_name, index, executor, job, result):
+        """Stop here and let go of the run: Bentra asks the approvers and queues the run
+        again when one of them approves. A message that can't be filled in fails the run."""
+        variables = executor.variables if isinstance(executor.variables, dict) else {}
+        try:
+            message = approval_step.message(step, {
+                "steps": self._outputs, "inputs": _job_form_data(job), "vars": variables})
+        except module_expressions.ExpressionError as exc:
+            result["error"] = f"Step '{step_name}': approval.message: {exc}"
+            result["status"] = "failed"
+            result["failed_step_index"] = index
+            return
+        logger.info(f"Step '{step_name}' needs approval; pausing the run")
+        result["status"] = "paused"
+        result["paused"] = {"step_index": index, "step_name": step_name, "message": message}
+
+    def _restore_step(self, step, earlier) -> str:
+        """A step that ran before the pause: its outputs and result, for conditions and
+        later steps. Returns its status ("skipped" when Bentra had nothing for it)."""
+        status = (earlier or {}).get("status") or "skipped"
+        outputs = (earlier or {}).get("outputs")
+        step_id = step.get("id")
+        if isinstance(step_id, str) and isinstance(outputs, dict) and outputs:
+            self._outputs[step_id] = outputs
+        self._record_status(step, status, bool((earlier or {}).get("continue_on_error")))
+        return status
 
     def _decide(self, step, executor, job, failed_step=None):
         """The step's ``if:`` decision: ``{expression, result, values}``, or with ``error``
@@ -1737,10 +1792,10 @@ class WorkflowRunner:
     @staticmethod
     def _close_log_stream(log_publisher, result):
         """Publish the failure reason (tagged to the responsible step) and stream_end."""
-        _valid_statuses = {"success", "failed", "timeout"}
+        _valid_statuses = {"success", "failed", "timeout", "paused"}
         stream_status = result["status"] if result["status"] in _valid_statuses else "failed"
         try:
-            if stream_status != "success" and result["error"]:
+            if stream_status not in ("success", "paused") and result["error"]:
                 index = result.get("failed_step_index")
                 if index is None:
                     # Failure happened during setup: attribute it to "Set up job".

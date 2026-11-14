@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-11-14
+
+### Added
+- **Approval steps.** A step with `approval: true` or `approval: {message: ...}` (and a true
+  `if:`) stops the run: the runner completes with `status: "paused"` and
+  `paused: {step_index, step_name, message}`, closes the log stream with `paused`, and lets go
+  of the run. `${{ }}` in the message is filled in from step outputs, inputs and variables.
+  Once approved, Bentra queues the run again and the claimed job carries
+  `resume: {step_index, steps: [{index, status, outputs, continue_on_error}]}`: the runner
+  takes the earlier steps' results and outputs from it (no events for them), treats the
+  approval as given, and continues at that step. The workspace is new, so files written
+  before the pause are gone. No approval is asked once a step has failed. Needs Bentra with
+  approval steps.
+
 ## [0.20.0] - 2026-11-14
 
 ### Added

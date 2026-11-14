@@ -593,6 +593,113 @@ class FailureHandlerTests(ProcessJobHarness):
         self.assertEqual(ran, ["Break", "Report"])
 
 
+class ApprovalStepTests(ProcessJobHarness):
+    STEPS = [
+        {"id": "plan", "name": "Plan", "run": "p"},
+        {"name": "Apply", "approval": {"message": "Apply ${{ steps.plan.outputs.changes }} changes?"},
+         "if": "steps.plan.outputs.changes > 0", "run": "a"},
+        {"name": "Report", "if": "steps.plan.outcome == 'success'", "run": "r"},
+    ]
+
+    def run_steps(self, job=None, steps=None, results=None):
+        self.workflow = {"steps": steps or self.STEPS}
+        results = results or {}
+
+        def execute(name, command, **kwargs):
+            if name == "Plan":
+                self.executor.step_outputs["plan"] = {"changes": 3}
+            return _step_result(name, results.get(name, "success"))
+
+        self.executor.execute_step.side_effect = execute
+        posted = self.run_job(job)
+        return posted, [call.args[0] for call in self.executor.execute_step.call_args_list]
+
+    def resumed_job(self, **extra):
+        return _build_job(top_level_extra={"resume": {
+            "step_index": 2, "approved_by": "Dana",
+            "steps": [{"index": 1, "status": "success", "outputs": {"changes": 3},
+                       "continue_on_error": False}],
+            **extra,
+        }})
+
+    def test_the_run_pauses_at_an_approval_step(self):
+        posted, ran = self.run_steps()
+
+        self.assertEqual(ran, ["Plan"])
+        self.assertEqual(posted["status"], "paused")
+        self.assertEqual(posted["paused"], {
+            "step_index": 2, "step_name": "Apply", "message": "Apply 3 changes?"})
+        self.assertEqual(posted["error"], "")
+        self.assertEqual(self.publisher.close.call_args.kwargs["status"], "paused")
+        self.assertTrue(self.runner.last_job_success)
+        self.assertNotIn(2, {e["index"] for e in self.events("step_end")})
+
+    def test_a_resumed_job_continues_at_the_approved_step(self):
+        posted, ran = self.run_steps(self.resumed_job())
+
+        self.assertEqual(ran, ["Apply", "Report"])
+        self.assertEqual(posted["status"], "success")
+        self.assertNotIn("paused", posted)
+        decision = self.executor.execute_step.call_args_list[0].kwargs["decision"]
+        self.assertEqual(decision["values"], {"steps.plan.outputs.changes": 3})
+        self.assertNotIn(1, {e["index"] for e in self.events("step_end")})
+
+    def test_a_false_condition_skips_the_step_without_asking(self):
+        steps = [{"name": "Apply", "approval": True, "if": "false", "run": "a"},
+                 {"name": "After", "run": "b"}]
+        posted, ran = self.run_steps(steps=steps)
+
+        self.assertEqual((posted["status"], ran), ("success", ["After"]))
+
+    def test_approval_true_has_no_message(self):
+        posted, _ran = self.run_steps(steps=[{"name": "Apply", "approval": True, "run": "a"}])
+        self.assertEqual(posted["paused"]["message"], "")
+
+    def test_approval_false_is_an_ordinary_step(self):
+        posted, ran = self.run_steps(steps=[{"name": "Apply", "approval": False, "run": "a"}])
+        self.assertEqual((posted["status"], ran), ("success", ["Apply"]))
+
+    def test_no_approval_is_asked_after_a_failure(self):
+        steps = [{"name": "Break", "run": "b"},
+                 {"name": "Apply", "approval": True, "if": "always()", "run": "a"}]
+        posted, ran = self.run_steps(steps=steps, results={"Break": "failed"})
+
+        self.assertEqual((posted["status"], ran), ("failed", ["Break", "Apply"]))
+
+    def test_a_second_approval_step_pauses_the_resumed_job(self):
+        steps = [*self.STEPS[:2], {"name": "Promote", "approval": True, "run": "x"}]
+        posted, ran = self.run_steps(self.resumed_job(), steps=steps)
+
+        self.assertEqual(ran, ["Apply"])
+        self.assertEqual(posted["paused"]["step_index"], 3)
+
+    def test_a_message_that_cannot_be_filled_in_fails_the_run(self):
+        steps = [{"name": "Apply", "approval": {"message": "${{ steps.nope.outputs.x }}"},
+                  "run": "a"}]
+        posted, ran = self.run_steps(steps=steps)
+
+        self.assertEqual((posted["status"], ran), ("failed", []))
+        self.assertIn("approval.message", posted["error"])
+
+    def test_a_soft_failure_before_the_pause_still_fails_the_resumed_run(self):
+        job = self.resumed_job(steps=[
+            {"index": 1, "status": "failed", "outputs": {"changes": 3}, "continue_on_error": True}])
+        steps = [{**self.STEPS[0], "continue_on_error": True}, self.STEPS[1],
+                 {"name": "Report", "if": "steps.plan.outcome == 'failure'", "run": "r"}]
+        posted, ran = self.run_steps(job, steps=steps)
+
+        self.assertEqual(ran, ["Apply", "Report"])
+        self.assertEqual(posted["status"], "failed")
+
+    def test_bad_approval_fails_setup(self):
+        for bad in ("yes", {"reviewers": ["a"]}, {"message": 5}):
+            with self.subTest(bad=bad):
+                posted, ran = self.run_steps(
+                    steps=[{"name": "Apply", "approval": bad, "run": "a"}])
+                self.assertEqual((posted["status"], ran), ("failed", []))
+                self.assertIn("approval", posted["error"])
+
+
 class ConditionalWorkflowEndToEndTests(unittest.TestCase):
     """A real workflow.yml through process_job with real bash steps; only the HTTP edges
     (log publisher, secrets, completion) are replaced."""
