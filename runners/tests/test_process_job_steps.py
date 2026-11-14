@@ -502,3 +502,72 @@ class AttemptTokenTests(ProcessJobHarness):
         self.assertEqual(seen, {"secrets": "tok-123", "complete": "tok-123"})
         self.assertEqual(publisher_cls.call_args.kwargs["headers"]["X-Attempt-Token"], "tok-123")
         self.assertNotIn("X-Attempt-Token", self.runner._session.headers)
+
+
+class ConditionalWorkflowEndToEndTests(unittest.TestCase):
+    """A real workflow.yml through process_job with real bash steps; only the HTTP edges
+    (log publisher, secrets, completion) are replaced."""
+
+    WORKFLOW = """
+name: Provision bucket
+steps:
+  - id: lookup
+    name: Look up
+    run: |
+      echo "exists=true" >> "$BENTRA_OUTPUT_FILE"
+      echo "count=3" >> "$BENTRA_OUTPUT_FILE"
+  - name: Update
+    if: steps.lookup.outputs.exists == true && steps.lookup.outputs.count > 2
+    run: |
+      test "$(jq -r .lookup.count "$BENTRA_STEP_OUTPUTS")" = 3 || python3 -c \\
+        "import json,os,sys; sys.exit(json.load(open(os.environ['BENTRA_STEP_OUTPUTS']))['lookup']['count'] != 3)"
+      echo updated
+  - name: Create
+    if: steps.lookup.outputs.exists != true
+    run: echo created
+  - name: Production only
+    if: ${{ inputs.environment == 'production' }}
+    run: echo production
+"""
+
+    def run_job(self, environment):
+        publisher = MagicMock()
+        publisher.publish_plan.return_value = (True, "")
+        runner = WorkflowRunner()
+        runner.post_completion = MagicMock()
+        job = _build_job(top_level_extra={"form_data": {"environment": environment}})
+        job["source"] = {"version_number": 1, "working_directory": "",
+                         "workflow_file_path": "workflow.yml",
+                         "files": [{"path": "workflow.yml", "content": self.WORKFLOW}]}
+        with (
+            patch("worker.LOG_STREAMING_ENABLED", True),
+            patch("worker.LogPublisher", MagicMock(return_value=publisher)),
+            patch.object(runner.secrets_client, "fetch_run_secrets", MagicMock(return_value={})),
+        ):
+            runner.process_job(job)
+        ends = {event["index"]: event for event in
+                (call.args[0] for call in publisher.publish_event.call_args_list)
+                if event["type"] == "step_end"}
+        return runner.post_completion.call_args.args[1], ends
+
+    def test_outputs_drive_which_steps_run(self):
+        posted, ends = self.run_job("staging")
+
+        self.assertEqual(posted["status"], "success", posted.get("error"))
+        self.assertEqual([ends[i]["status"] for i in (1, 2, 3, 4)],
+                         ["success", "success", "skipped", "skipped"])
+        self.assertEqual(ends[1]["outputs"], {"exists": True, "count": 3})
+        self.assertEqual(ends[2]["decision"]["values"], {
+            "steps.lookup.outputs.exists": True, "steps.lookup.outputs.count": 3})
+        self.assertIs(ends[2]["decision"]["result"], True)
+        self.assertEqual(ends[3]["decision"]["result"], False)
+        self.assertEqual(ends[4]["decision"], {
+            "expression": "inputs.environment == 'production'", "result": False,
+            "values": {"inputs.environment": "staging"}})
+
+    def test_an_input_turns_a_step_on(self):
+        posted, ends = self.run_job("production")
+
+        self.assertEqual(posted["status"], "success", posted.get("error"))
+        self.assertEqual(ends[4]["status"], "success")
+        self.assertIs(ends[4]["decision"]["result"], True)
