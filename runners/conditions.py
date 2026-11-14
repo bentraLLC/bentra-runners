@@ -259,6 +259,7 @@ def _asks_about_failure(left, right) -> bool:
     def is_result(node):
         return (node[0] == "ref" and node[1][0] == "steps" and len(node[1]) == 3
                 and node[1][2] in STEP_FIELDS)
+
     def is_failure(node):
         return node == ("literal", "failure")
     return (is_result(left) and is_failure(right)) or (is_result(right) and is_failure(left))

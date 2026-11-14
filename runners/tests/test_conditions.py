@@ -207,3 +207,16 @@ def test_failure_records_which_step_failed():
 def test_runs_after_failure(expression, expected):
     assert conditions.runs_after_failure(conditions.parse(expression)) is expected
 
+
+
+def test_shared_vectors_match_bentos_copy():
+    """conditions_vectors.json is also run by Bentra's checker (a copy of conditions.py)."""
+    import json
+    vectors = json.loads((Path(__file__).parent / "conditions_vectors.json").read_text())
+    for expression, expected in vectors["results"]:
+        assert conditions.evaluate(expression, vectors["context"])["result"] is expected
+    for expression in vectors["syntax_errors"]:
+        with pytest.raises(ConditionError):
+            conditions.parse(expression)
+    for expression, expected in vectors["runs_after_failure"]:
+        assert conditions.runs_after_failure(conditions.parse(expression)) is expected
