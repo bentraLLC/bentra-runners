@@ -7,6 +7,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-11-13
+
+### Fixed
+- A module step's `auth` masks only the fields the module marks secret (from the pinned
+  package's module.yaml: `token`, `password`, `key`, `client_secret`, or a custom field with
+  `secret: true`). 0.18.0 masked every auth value, and since masking covers the whole job, a
+  plain value such as a warehouse name showed as `***` in every log line and output of the
+  run. A method the manifest doesn't declare still masks every value.
+
 ## [0.18.0] - 2026-11-12
 
 ### Changed

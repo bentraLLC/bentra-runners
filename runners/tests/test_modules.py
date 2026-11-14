@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 
 RUNNERS_DIR = Path(__file__).resolve().parents[1]
 if str(RUNNERS_DIR) not in sys.path:
@@ -20,6 +21,7 @@ if str(RUNNERS_DIR) not in sys.path:
 import capabilities  # noqa: E402
 import masking  # noqa: E402
 import module_contract  # noqa: E402
+import module_auth  # noqa: E402
 import module_expressions  # noqa: E402
 import module_step  # noqa: E402
 import step_plan  # noqa: E402
@@ -34,7 +36,20 @@ kind: Module
 metadata: {name: demo, description: Demo module.}
 runtime: {language: bash}
 defaults: {timeout_seconds: 30}
+auth:
+  required: false
+  methods:
+    - type: token
+    - type: basic
+    - type: custom
+      name: warehouse_token
+      fields:
+        warehouse: {type: string, required: true}
+        token: {type: string, secret: true, required: true}
 actions:
+  - name: grant
+    description: Print what the auth file holds.
+    entrypoint: actions/grant.sh
   - name: greet
     description: Say hello.
     entrypoint: actions/greet.sh
@@ -48,6 +63,12 @@ actions:
         greeting: {type: string}
         token: {type: string, x-bentra-secret: true}
       required: [greeting]
+"""
+
+# Prints every auth field (a careless module): masking decides what reaches the log.
+GRANT = """\
+sed -E 's/[{}"]//g; s/, /\\n/g' "$BENTRA_AUTH_FILE"; echo
+printf '{"seen": "%s"}' "$(sed -E 's/.*"warehouse": *"([^"]*)".*/\\1/' "$BENTRA_AUTH_FILE")" > "$BENTRA_OUTPUT_FILE"
 """
 
 # Bash only: the action's environment is an allowlist, so nothing else is sure to be usable.
@@ -108,7 +129,8 @@ class FakeBentra:
 
 @pytest.fixture
 def demo(tmp_path):
-    content = package({"module.yaml": MANIFEST, "actions/greet.sh": GREET})
+    content = package({"module.yaml": MANIFEST, "actions/greet.sh": GREET,
+                       "actions/grant.sh": GRANT})
     lock = lock_for(content)
     bentra = FakeBentra(content, lock)
     manager = ModuleManager(API, bentra, cache_dir=str(tmp_path / "cache"))
@@ -376,7 +398,7 @@ def test_timeout_stops_the_whole_process_group(tmp_path):
 def test_input_validation():
     import yaml
 
-    action = yaml.safe_load(MANIFEST)["actions"][0]
+    action = next(a for a in yaml.safe_load(MANIFEST)["actions"] if a["name"] == "greet")
     assert module_contract.validate_inputs(action, {"name": "ada"}) == ""
     assert "required" in module_contract.validate_inputs(action, {})
     assert "Input name" in module_contract.validate_inputs(action, {"name": 5})
@@ -466,6 +488,88 @@ def test_step_failures_are_reported_not_raised(demo):
     unknown = {"name": "x", "module": {"name": "demo", "version": "1.0.0", "action": "nope"}}
     assert "has no action 'nope'" in steps.execute(unknown, 2, 60, {}, {},
                                                     lambda *_: None)["stderr"]
+
+
+# -- auth masking -------------------------------------------------------------------
+
+GRANT_STEP = {"id": "grant", "name": "Grant access", "module": {
+    "name": "demo", "version": "1.0.0", "action": "grant",
+    "auth": {"type": "warehouse_token", "warehouse": "wh-dev",
+             "token": "${{ vars.WAREHOUSE_TOKEN }}"}}}
+WAREHOUSE_SECRET = "warehouse-secret-value"
+
+
+def test_secret_fields_follow_the_manifest():
+    manifest = yaml.safe_load(MANIFEST)
+    assert module_auth.secret_fields(manifest, "token") == {"token"}
+    assert module_auth.secret_fields(manifest, "basic") == {"password"}
+    assert module_auth.secret_fields(manifest, "warehouse_token") == {"token"}
+    for builtin, expected in module_auth.BUILTIN_SECRET_FIELDS.items():
+        declared = {"auth": {"methods": [{"type": builtin}]}}
+        assert module_auth.secret_fields(declared, builtin) == expected
+    # Not declared, or unreadable: None, and the step masks every value.
+    assert module_auth.secret_fields(manifest, "api_key") is None
+    assert module_auth.secret_fields({}, "token") is None
+    assert module_auth.secret_fields({"auth": {"methods": "token"}}, "token") is None
+    assert module_auth.secret_fields(
+        {"auth": {"methods": [{"type": "custom", "name": "x", "fields": []}]}}, "x") is None
+    assert module_auth.secret_fields(None, "token") is None
+
+
+def test_only_secret_auth_fields_are_masked():
+    manifest = yaml.safe_load(MANIFEST)
+    basic = {"type": "basic", "username": "deploy-bot", "password": "${{ vars.PW }}"}
+    module_step.resolve_auth(basic, {}, {"PW": "hunter2-secret"}, manifest)
+    assert masking.active() == ("hunter2-secret",)
+    assert masking.mask("deploy-bot hunter2-secret", masking.active()) == "deploy-bot ***"
+
+
+def test_undeclared_auth_type_masks_every_value():
+    module_step.resolve_auth({"type": "api_key", "key": "k-123456", "region": "eu-west"},
+                             {}, {}, yaml.safe_load(MANIFEST))
+    assert set(masking.active()) == {"k-123456", "eu-west"}
+
+
+def test_auth_secret_masked_and_plain_values_kept_in_the_step(demo):
+    bentra, manager, lock, tmp_path = demo
+    steps = module_step.ModuleSteps(manager, {"job_id": JOB, "modules": [lock]},
+                                    str(tmp_path / "pkgs"))
+    assert steps.prepare(lambda message: None) == ""
+    published = []
+    result = steps.execute(GRANT_STEP, 2, 60, {}, {"WAREHOUSE_TOKEN": WAREHOUSE_SECRET},
+                           lambda stream, text: published.append(
+                               masking.mask(text, masking.active())))
+    assert result["status"] == "success", result["stderr"]
+    assert masking.active() == (WAREHOUSE_SECRET,)
+    text = "\n".join(published)
+    assert "warehouse: wh-dev" in text and "token: ***" in text
+    assert WAREHOUSE_SECRET not in text
+    assert result["outputs"] == {"seen": "wh-dev"}
+
+
+def test_whole_job_masks_auth_secrets_in_every_later_step(harness):
+    case, job, bentra = harness
+    case.runner.secrets_client.variables = {**VARIABLES, "WAREHOUSE_TOKEN": WAREHOUSE_SECRET}
+    case.workflow = {"steps": [GRANT_STEP, {"name": "Echo", "run": "echo"}]}
+    echoed = {**case.executor.execute_step.return_value,
+              "stdout": f"using {WAREHOUSE_SECRET} on wh-dev"}
+    case.executor.execute_step.return_value = echoed
+    # The real completion post (it masks); only the HTTP call is stubbed.
+    from unittest.mock import MagicMock, patch
+
+    from worker import WorkflowRunner
+
+    case.runner.post_completion = MagicMock(side_effect=lambda job_id, result: (
+        WorkflowRunner.post_completion(case.runner, job_id, result, sleep=lambda _s: None)))
+    with patch.object(case.runner._session, "post") as post:
+        post.return_value.status_code = 200
+        assert case.run_job(job)["status"] == "success"
+    posted = post.call_args.kwargs["json"]
+    steps = {step["name"]: step for step in posted["steps"]}
+    assert steps["Echo"]["stdout"] == "using *** on wh-dev"
+    assert "warehouse: wh-dev" in steps["Grant access"]["stdout"]
+    assert "token: ***" in steps["Grant access"]["stdout"]
+    assert WAREHOUSE_SECRET not in json.dumps(posted)
 
 
 def test_prepare_reports_why_a_module_cannot_run(demo):

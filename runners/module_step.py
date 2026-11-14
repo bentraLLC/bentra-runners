@@ -15,13 +15,14 @@
 Bentra validated the step when the workflow version was cut and pinned the package
 (the job's ``modules``). Here the step is checked against those pins, the packages are
 prepared before any step runs, and each action runs through module_contract. The step's
-``auth`` resolves against the run's inputs and variables (never step outputs), every value
-is masked, and the action reads it from $BENTRA_AUTH_FILE.
+``auth`` resolves against the run's inputs and variables (never step outputs), the fields the
+module marks secret are masked, and the action reads it from $BENTRA_AUTH_FILE.
 """
 import logging
 from datetime import datetime, timezone
 
 import masking
+import module_auth
 import module_contract
 import module_expressions
 from module_manager import ModuleError
@@ -95,14 +96,19 @@ def step_timeout(step: dict, action: dict, manifest: dict, ceiling: float) -> fl
     return max(1.0, min(float(wanted), float(ceiling)))
 
 
-def resolve_auth(spec, inputs_context: dict, variables: dict) -> dict | None:
-    """The step's ``auth`` with its expressions resolved, every value masked from here on.
-    None when the step passes no auth."""
+def resolve_auth(spec, inputs_context: dict, variables: dict, manifest) -> dict | None:
+    """The step's ``auth`` with its expressions resolved. None when the step passes none.
+
+    The fields the module marks secret are masked for the rest of the job; plain fields are
+    not (masking is job-wide substring replacement). When the manifest doesn't declare the
+    method, every value is masked."""
     if spec is None:
         return None
     resolved = module_expressions.resolve(spec, {"inputs": inputs_context, "vars": variables})
+    secret = module_auth.secret_fields(manifest, resolved.get("type"))
     masking.add_active(str(value) for key, value in resolved.items()
-                       if key != "type" and value not in (None, ""))
+                       if key != "type" and value not in (None, "")
+                       and (secret is None or key in secret))
     return resolved
 
 
@@ -172,7 +178,7 @@ class ModuleSteps:
         if problem:
             return problem
         try:
-            auth = resolve_auth(spec.get("auth"), inputs_context, variables)
+            auth = resolve_auth(spec.get("auth"), inputs_context, variables, module.manifest)
         except module_expressions.ExpressionError as exc:
             return f"auth: {exc}"
         outcome = module_contract.run_action(
