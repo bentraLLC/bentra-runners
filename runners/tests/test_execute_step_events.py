@@ -133,3 +133,80 @@ class ContinueOnErrorTests(ExecuteStepBase):
 
     def test_defaults_false(self):
         self.assertFalse(self.executor.execute_step("s", "true", step_index=1)["continue_on_error"])
+
+
+class StepOutputTests(ExecuteStepBase):
+    def setUp(self):
+        super().setUp()
+        self.executor.step_outputs = {}
+
+    def test_name_value_lines_become_typed_outputs(self):
+        result = self.executor.execute_step(
+            "Look up", 'echo "exists=true" >> "$BENTRA_OUTPUT_FILE"\n'
+                       'echo "name=bucket-a" >> "$BENTRA_OUTPUT_FILE"',
+            step_config={"id": "lookup"}, step_index=1)
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["outputs"], {"exists": True, "name": "bucket-a"})
+        self.assertEqual(self.executor.step_outputs, {"lookup": {"exists": True, "name": "bucket-a"}})
+        (end,) = self.events("step_end")
+        self.assertEqual(end["outputs"], {"exists": True, "name": "bucket-a"})
+
+    def test_json_object_becomes_outputs(self):
+        result = self.executor.execute_step(
+            "Plan", """echo '{"count": 2, "vpc": {"id": "vpc-1"}}' > "$BENTRA_OUTPUT_FILE" """,
+            step_config={"id": "plan"}, step_index=1)
+
+        self.assertEqual(result["outputs"], {"count": 2, "vpc": {"id": "vpc-1"}})
+
+    def test_outputs_without_an_id_are_reported_but_not_referable(self):
+        result = self.executor.execute_step(
+            "s", 'echo "a=1" >> "$BENTRA_OUTPUT_FILE"', step_index=1)
+
+        self.assertEqual(result["outputs"], {"a": 1})
+        self.assertEqual(self.executor.step_outputs, {})
+
+    def test_no_output_file_content_means_no_outputs_key(self):
+        result = self.executor.execute_step("s", "echo hi", step_index=1)
+
+        self.assertNotIn("outputs", result)
+        self.assertNotIn("outputs", self.events("step_end")[0])
+
+    def test_unreadable_output_file_fails_the_step(self):
+        result = self.executor.execute_step(
+            "s", 'echo "not an output" >> "$BENTRA_OUTPUT_FILE"', step_index=1)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("name=value", result["stderr"])
+
+    def test_outputs_of_a_failed_step_are_kept(self):
+        result = self.executor.execute_step(
+            "s", 'echo "code=404" >> "$BENTRA_OUTPUT_FILE"; exit 3',
+            step_config={"id": "call"}, step_index=1)
+
+        self.assertEqual((result["status"], result["exit_code"]), ("failed", 3))
+        self.assertEqual(self.executor.step_outputs, {"call": {"code": 404}})
+
+    def test_secret_values_in_outputs_are_masked_in_the_report(self):
+        import masking
+        masking.set_active(["s3cr3t-value"])
+        self.addCleanup(masking.clear_active)
+        result = self.executor.execute_step(
+            "s", 'echo "token=s3cr3t-value" >> "$BENTRA_OUTPUT_FILE"',
+            step_config={"id": "t"}, step_index=1)
+
+        self.assertEqual(result["outputs"], {"token": "***"})
+        self.assertEqual(self.executor.step_outputs["t"], {"token": "s3cr3t-value"})
+
+    def test_decision_is_sent_with_step_end(self):
+        decision = {"expression": "true", "result": True, "values": {}}
+        result = self.executor.execute_step("s", "echo hi", step_index=1, decision=decision)
+
+        self.assertEqual(result["decision"], decision)
+        self.assertEqual(self.events("step_end")[0]["decision"], decision)
+
+    def test_output_file_is_removed_after_the_step(self):
+        result = self.executor.execute_step("s", 'echo "$BENTRA_OUTPUT_FILE"', step_index=1)
+
+        self.assertFalse(Path(result["stdout"].strip()).exists())
+

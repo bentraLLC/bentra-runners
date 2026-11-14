@@ -34,8 +34,10 @@ from github_client import GitHubClient, TokenProvider
 from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
 from control_plane_health import ConnectivityTracker
 import capabilities
+import conditions
 import masking
 import module_step
+import step_outputs
 from masking import mask, mask_steps
 from module_manager import ModuleManager, default_cache_dir, kill_group
 from snapshot_client import SnapshotClient, SnapshotError, default_cache
@@ -523,7 +525,7 @@ class WorkflowExecutor:
         self.log_publisher = log_publisher
         self.datasets_dir = None  # set by process_job when the workflow declares datasets
         self.inputs_dir = None  # set by process_job when the workflow reads other jobs' datasets
-        self.step_outputs = None  # step id -> outputs of earlier module steps, when any
+        self.step_outputs = None  # step id -> outputs of earlier steps
 
         # Initialize structured logger with execution context
         self.logger = StructuredLogger(
@@ -601,7 +603,7 @@ class WorkflowExecutor:
             with os.fdopen(fd, 'w') as f:
                 _json.dump(self.variables, f, indent=2)
 
-        # bento_step_outputs.json: what earlier module steps returned, keyed by step id.
+        # bento_step_outputs.json: what earlier steps returned, keyed by step id.
         # Owner-only: an output can be a secret.
         if self.step_outputs is not None:
             outputs_path = self.workspace_dir / STEP_OUTPUTS_FILE
@@ -669,9 +671,11 @@ class WorkflowExecutor:
         step_timeout=STEP_TIMEOUT,
         step_index=None,
         step_kind=KIND_WORKFLOW,
+        decision=None,
     ):
         """Execute a single workflow step under a strict shell, publishing
-        step_start / step_check / step_end events around it."""
+        step_start / step_check / step_end events around it. What the step writes to
+        $BENTRA_OUTPUT_FILE becomes its outputs. ``decision`` is its ``if:`` result."""
         step_config = step_config or {}
         logger.info(f"Executing step: {step_name}")
         self._apply_step_tool_versions(step_config)
@@ -700,8 +704,12 @@ class WorkflowExecutor:
         step_start_time = time.time()
         self._audit_step_start(step_name, step_command, step_timeout)
 
+        descriptor, output_path = tempfile.mkstemp(prefix="step_output_")
+        os.close(descriptor)
         try:
-            self._run_step_process(step_name, step_command, step_index, step_timeout, step_result)
+            self._run_step_process(
+                step_name, step_command, step_index, step_timeout, step_result, output_path)
+            self._collect_outputs(step_config, output_path, step_result)
         except Exception as e:
             step_result["status"] = "failed"
             step_result["exit_code"] = -1
@@ -711,18 +719,49 @@ class WorkflowExecutor:
                 "step_exception", step=step_name, error=str(e),
                 duration_seconds=time.time() - step_start_time,
             )
+        finally:
+            try:
+                os.unlink(output_path)
+            except OSError:
+                pass
 
         self._apply_failed_checks(step_result)
         step_result["completed_at"] = datetime.now(timezone.utc).isoformat()
-        self._publish_event({
+        event = {
             "type": "step_end",
             "index": step_index,
             "status": step_result["status"],
             "exit_code": step_result["exit_code"],
             "completed_at": step_result["completed_at"],
             "tool_versions": step_result["tool_versions"],
-        })
+        }
+        if step_result.get("outputs"):
+            event["outputs"] = step_result["outputs"]
+        if decision is not None:
+            step_result["decision"] = event["decision"] = decision
+        self._publish_event(event)
         return step_result
+
+    def _collect_outputs(self, step_config, output_path, step_result):
+        """Read the step's output file. A file that can't be read fails a step that
+        otherwise succeeded; a step that already failed keeps its own failure."""
+        if step_result["status"] == "timeout":
+            return
+        outputs, problem = step_outputs.read(output_path)
+        if problem:
+            if step_result["status"] == "success":
+                step_result["status"] = "failed"
+                step_result["stderr"] = (step_result["stderr"] + "\n" + problem).strip()
+                if self.log_publisher is not None:
+                    self.log_publisher.publish_line(
+                        step_result["name"], "stderr", problem, step_index=step_result["index"])
+            return
+        if not outputs:
+            return
+        step_result["outputs"] = masking.mask_value(outputs, masking.active())
+        step_id = step_config.get("id")
+        if isinstance(step_id, str) and self.step_outputs is not None:
+            self.step_outputs[step_id] = outputs
 
     def _apply_step_tool_versions(self, step_config):
         tools = step_config.get("tools") or {}
@@ -766,10 +805,13 @@ class WorkflowExecutor:
 
         return publish
 
-    def _run_step_process(self, step_name, step_command, step_index, step_timeout, step_result):
+    def _run_step_process(self, step_name, step_command, step_index, step_timeout, step_result,
+                          output_path=None):
         import threading
 
         env = self._prepare_environment()
+        if output_path:
+            env['BENTRA_OUTPUT_FILE'] = output_path
         self._write_bento_files(env)
         step_start_time = time.time()
 
@@ -935,8 +977,9 @@ def _step_start_event(index: int, name: str, kind: str) -> dict:
     }
 
 
-def _step_end_event(index: int, status: str, exit_code=None, tool_versions=None) -> dict:
-    return {
+def _step_end_event(index: int, status: str, exit_code=None, tool_versions=None,
+                    decision=None) -> dict:
+    event = {
         "type": "step_end",
         "index": index,
         "status": status,
@@ -944,6 +987,43 @@ def _step_end_event(index: int, status: str, exit_code=None, tool_versions=None)
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "tool_versions": tool_versions or {},
     }
+    if decision is not None:
+        event["decision"] = decision
+    return event
+
+
+def _condition_problem(steps) -> str:
+    """"" when every step id is unique and every ``if:`` is a valid expression that only
+    reads earlier steps, else the problem. Checked before any step runs."""
+    seen = set()
+    for number, step in enumerate(steps, start=1):
+        where = f"step {number} ({step.get('name') or 'unnamed'})"
+        if "if" in step:
+            try:
+                references = conditions.step_references(conditions.parse(step["if"]))
+            except conditions.ConditionError as exc:
+                return f"{where}: if: {exc}"
+            unknown = sorted(references - seen)
+            if unknown:
+                return (f"{where}: if: reads steps.{unknown[0]}, but no earlier step has "
+                        f"id: {unknown[0]}")
+        step_id = step.get("id")
+        if isinstance(step_id, str):
+            if step_id in seen:
+                return f"{where}: id '{step_id}' is used by more than one step"
+            seen.add(step_id)
+    return ""
+
+
+def _decision_argument(decision) -> dict:
+    return {} if decision is None else {"decision": decision}
+
+
+def _skipped_step(name: str, index: int, decision: dict) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    return {"name": name, "index": index, "status": "skipped", "started_at": None,
+            "completed_at": now, "exit_code": None, "stdout": "", "stderr": "",
+            "checks": [], "decision": decision}
 
 
 def _run_directory(workspace_dir: str, working_directory) -> str | None:
@@ -1068,6 +1148,8 @@ class WorkflowRunner:
         self._declared_inputs = []
         self._modules = None
         self._modules_dir = None
+        self._outputs = {}  # step id -> outputs, for conditions, module inputs and later steps
+        self._step_status = {}  # step id -> {outcome, conclusion}
         masking.clear_active()
         log_publisher = None
         heartbeat = None
@@ -1303,6 +1385,11 @@ class WorkflowRunner:
         if module_error:
             _fail(result, f"Invalid workflow YAML format: {module_error}")
             return None
+        condition_error = _condition_problem(
+            [step for step in workflow["steps"] if isinstance(step, dict)])
+        if condition_error:
+            _fail(result, f"Invalid workflow YAML format: {condition_error}")
+            return None
         plan = build_step_plan(
             workflow, run_dir or workspace_dir, publish_datasets=bool(declarations)
         )
@@ -1391,11 +1478,12 @@ class WorkflowRunner:
             result["error"] = error
             result["failed_step_index"] = index
             return False
+        modules.outputs = self._outputs
         self._modules = modules
-        executor.step_outputs = modules.outputs
         return True
 
-    def _execute_module_step(self, executor, step, index, remaining, log_publisher, job):
+    def _execute_module_step(self, executor, step, index, remaining, log_publisher, job,
+                             decision=None):
         """Run one module action (validated at plan time, package ready)."""
         name = step.get("name") or "Unnamed step"
         _publish_event(log_publisher, _step_start_event(index, name, module_step.KIND))
@@ -1409,8 +1497,11 @@ class WorkflowRunner:
             step, index, min(STEP_TIMEOUT, max(1.0, remaining)), _job_form_data(job),
             executor.variables, publish_line,
         )
+        if decision is not None:
+            step_result["decision"] = decision
         _publish_event(log_publisher, {
-            **_step_end_event(index, step_result["status"], exit_code=step_result["exit_code"]),
+            **_step_end_event(index, step_result["status"], exit_code=step_result["exit_code"],
+                              decision=decision),
             "outputs": step_result["outputs"],
         })
         return step_result
@@ -1448,12 +1539,15 @@ class WorkflowRunner:
         return True
 
     def _run_workflow_steps(self, executor, steps, first_index, log_publisher, result, job=None):
-        """Execute workflow.yml steps in order. Fail-fast unless a failed step
-        declares continue_on_error; the run is still reported failed."""
+        """Execute workflow.yml steps in order. A step with ``if:`` runs only when the
+        condition is true. Fail-fast unless a failed step declares continue_on_error; the
+        run is still reported failed."""
+        job = job or {}
         overall_timeout = executor.timeout
         start_time = time.time()
-        executed_steps_count = 0
+        handled_steps_count = 0
         run_failed_by = None
+        executor.step_outputs = self._outputs
 
         for offset, step in enumerate(_dict_steps(steps)):
             index = first_index + offset
@@ -1463,45 +1557,43 @@ class WorkflowRunner:
                 return
 
             step_name = step.get("name") or "Unnamed step"
-            special = github_dispatch.is_dispatch_step(step) or module_step.is_module_step(step)
-            if special:
-                executed_steps_count += 1
-                remaining = overall_timeout - (time.time() - start_time)
-                if module_step.is_module_step(step):
-                    step_result = self._execute_module_step(
-                        executor, step, index, remaining, log_publisher, job or {})
-                else:
-                    step_result = self._execute_dispatch_step(
-                        step, index, job or {}, remaining, log_publisher)
-                result["steps"].append(step_result)
-                if step_result["status"] == "success":
-                    continue
-                failure = f"Step '{step_name}' {step_result['status']}"
-                if step_result.get("continue_on_error") and step_result["status"] != "timeout":
-                    logger.warning(f"{failure} (continue_on_error)")
-                    run_failed_by = run_failed_by or (failure, index)
-                    continue
-                result["error"] = failure
-                result["status"] = step_result["status"]
-                result["failed_step_index"] = index
-                return
-
-            step_command = step.get("run", "")
-            if not step_command:
+            decision = self._decide(step, executor, job)
+            remaining = overall_timeout - (time.time() - start_time)
+            if decision is not None and "error" in decision:
+                step_result = self._condition_failed(step_name, index, decision, log_publisher)
+            elif decision is not None and not decision["result"]:
+                logger.info(f"Step '{step_name}' skipped: if: {decision['expression']} is false")
+                handled_steps_count += 1
+                result["steps"].append(_skipped_step(step_name, index, decision))
+                _publish_event(log_publisher, _step_end_event(index, "skipped", decision=decision))
+                self._record_status(step, "skipped")
+                continue
+            elif module_step.is_module_step(step):
+                step_result = self._execute_module_step(
+                    executor, step, index, remaining, log_publisher, job,
+                    **_decision_argument(decision))
+            elif github_dispatch.is_dispatch_step(step):
+                step_result = self._execute_dispatch_step(
+                    step, index, job, remaining, log_publisher, **_decision_argument(decision))
+            elif not step.get("run", ""):
                 logger.warning(f"Step '{step_name}' has no 'run' command, skipping")
                 _publish_event(log_publisher, _step_end_event(index, "skipped"))
+                self._record_status(step, "skipped")
                 continue
+            else:
+                step_result = executor.execute_step(
+                    step_name, step["run"], step_config=step, step_index=index,
+                    step_kind=KIND_WORKFLOW, **_decision_argument(decision),
+                )
 
-            executed_steps_count += 1
-            step_result = executor.execute_step(
-                step_name, step_command, step_config=step, step_index=index, step_kind=KIND_WORKFLOW
-            )
+            handled_steps_count += 1
             result["steps"].append(step_result)
+            continues = bool(step.get("continue_on_error", False))
+            self._record_status(step, step_result["status"], continues)
             if step_result["status"] == "success":
                 continue
-
             failure = f"Step '{step_name}' {step_result['status']}"
-            if step_result.get("continue_on_error") and step_result["status"] != "timeout":
+            if continues and step_result["status"] != "timeout":
                 logger.warning(f"{failure} (continue_on_error)")
                 run_failed_by = run_failed_by or (failure, index)
                 continue
@@ -1510,7 +1602,7 @@ class WorkflowRunner:
             result["failed_step_index"] = index
             return
 
-        if executed_steps_count == 0:
+        if handled_steps_count == 0:
             _fail(result, f"Workflow contains no executable steps (`run` or `{github_dispatch.STEP_KEY}`)")
         elif run_failed_by is not None:
             result["error"], result["failed_step_index"] = run_failed_by
@@ -1518,7 +1610,50 @@ class WorkflowRunner:
         else:
             result["status"] = "success"
 
-    def _execute_dispatch_step(self, step, index, job, timeout_seconds, log_publisher):
+    def _decide(self, step, executor, job):
+        """The step's ``if:`` decision: ``{expression, result, values}``, or with ``error``
+        when it can't be decided. None when the step has no condition. Masked: it is sent
+        to Bentra and shown on the run page."""
+        if "if" not in step:
+            return None
+        variables = executor.variables if isinstance(executor.variables, dict) else {}
+        context = {
+            "inputs": _job_form_data(job),
+            "vars": variables,
+            "steps": {
+                step_id: {"outputs": self._outputs.get(step_id) or {}, **status}
+                for step_id, status in self._step_status.items()
+            },
+            "secret_inputs": set(job.get("secret_fields") or ()),
+            "secret_vars": self.secrets_client.secret_names,
+        }
+        try:
+            decision = conditions.evaluate(step["if"], context)
+        except conditions.ConditionError as exc:
+            decision = {"expression": str(step["if"]), "error": str(exc)}
+        return masking.mask_value(decision, masking.active())
+
+    def _record_status(self, step, status, continue_on_error=False):
+        """What later conditions read as steps.<id>.outcome / .conclusion."""
+        step_id = step.get("id")
+        if not isinstance(step_id, str):
+            return
+        outcome = status if status in ("success", "skipped") else "failure"
+        conclusion = "success" if outcome == "failure" and continue_on_error else outcome
+        self._step_status[step_id] = {"outcome": outcome, "conclusion": conclusion}
+
+    @staticmethod
+    def _condition_failed(name, index, decision, log_publisher):
+        """A condition that can't be decided fails its step: never assume true or false."""
+        message = f"if: {decision['expression']}: {decision['error']}"
+        logger.error(f"Step '{name}': {message}")
+        if log_publisher is not None:
+            log_publisher.publish_line(name, "stderr", message, step_index=index)
+        _publish_event(log_publisher, _step_end_event(index, "failed", decision=decision))
+        return {**_skipped_step(name, index, decision), "status": "failed", "stderr": message}
+
+    def _execute_dispatch_step(self, step, index, job, timeout_seconds, log_publisher,
+                               decision=None):
         """Trigger a GitHub Actions workflow and wait for it (validated at plan time)."""
         name = step.get("name") or "Unnamed step"
         config, _ = github_dispatch.parse_config(step)
@@ -1573,7 +1708,9 @@ class WorkflowRunner:
             "continue_on_error": bool(step.get("continue_on_error", False)),
             "tool_versions": {},
         }
-        _publish_event(log_publisher, _step_end_event(index, status))
+        if decision is not None:
+            step_result["decision"] = decision
+        _publish_event(log_publisher, _step_end_event(index, status, decision=decision))
         return step_result
 
     @staticmethod

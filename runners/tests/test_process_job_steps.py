@@ -162,6 +162,169 @@ class StepLoopTests(ProcessJobHarness):
         self.assertEqual(self.run_job()["status"], "timeout")
 
 
+class ConditionalStepTests(ProcessJobHarness):
+    def job(self, **form_data):
+        return _build_job(top_level_extra={"form_data": form_data})
+
+    def skipped(self):
+        return [e for e in self.events("step_end") if e["status"] == "skipped"]
+
+    def test_false_condition_skips_the_step_with_its_decision(self):
+        self.workflow = {"steps": [
+            {"name": "Prod only", "if": "inputs.environment == 'production'", "run": "x"},
+            {"name": "Always", "run": "y"},
+        ]}
+        self.executor.execute_step.return_value = _step_result("Always")
+        posted = self.run_job(self.job(environment="staging"))
+
+        self.assertEqual(posted["status"], "success")
+        self.assertEqual(self.executor.execute_step.call_count, 1)
+        self.assertEqual(self.executor.execute_step.call_args.args[0], "Always")
+        (end,) = self.skipped()
+        self.assertEqual(end["index"], 1)
+        self.assertEqual(end["decision"], {
+            "expression": "inputs.environment == 'production'", "result": False,
+            "values": {"inputs.environment": "staging"},
+        })
+        self.assertEqual([e for e in self.events("step_start") if e["index"] == 1], [])
+        reported = next(step for step in posted["steps"] if step["name"] == "Prod only")
+        self.assertEqual((reported["status"], reported["decision"]["result"]), ("skipped", False))
+
+    def test_true_condition_runs_the_step_and_passes_the_decision(self):
+        self.workflow = {"steps": [
+            {"name": "Prod only", "if": "${{ inputs.environment == 'production' }}", "run": "x"},
+        ]}
+        self.executor.execute_step.return_value = _step_result("Prod only")
+        posted = self.run_job(self.job(environment="production"))
+
+        self.assertEqual(posted["status"], "success")
+        decision = self.executor.execute_step.call_args.kwargs["decision"]
+        self.assertEqual((decision["expression"], decision["result"]),
+                         ("inputs.environment == 'production'", True))
+
+    def test_step_without_condition_gets_no_decision_argument(self):
+        self.run_job()
+        self.assertNotIn("decision", self.executor.execute_step.call_args.kwargs)
+
+    def test_every_step_skipped_is_a_successful_run(self):
+        self.workflow = {"steps": [{"name": "Never", "if": "false", "run": "x"}]}
+        posted = self.run_job()
+
+        self.assertEqual(posted["status"], "success")
+        self.executor.execute_step.assert_not_called()
+
+    def test_condition_reads_an_earlier_steps_outputs_and_result(self):
+        self.workflow = {"steps": [
+            {"id": "lookup", "name": "Look up", "run": "x", "continue_on_error": True},
+            {"name": "Update", "if": "steps.lookup.outputs.exists == true", "run": "u"},
+            {"name": "Create", "if": "steps.lookup.outputs.exists != true", "run": "c"},
+            {"name": "Soft failure seen",
+             "if": "steps.lookup.outcome == 'failure' && steps.lookup.conclusion == 'success'",
+             "run": "s"},
+        ]}
+
+        def execute(name, command, **kwargs):
+            if name == "Look up":
+                self.executor.step_outputs["lookup"] = {"exists": True}
+                return _step_result(name, "failed", continue_on_error=True)
+            return _step_result(name)
+
+        self.executor.execute_step.side_effect = execute
+        self.run_job()
+
+        ran = [call.args[0] for call in self.executor.execute_step.call_args_list]
+        self.assertEqual(ran, ["Look up", "Update", "Soft failure seen"])
+        (end,) = self.skipped()
+        self.assertEqual(end["decision"]["values"], {"steps.lookup.outputs.exists": True})
+
+    def test_a_skipped_step_reads_as_skipped_with_null_outputs(self):
+        self.workflow = {"steps": [
+            {"id": "first", "name": "First", "if": "false", "run": "x"},
+            {"name": "Second",
+             "if": "steps.first.outcome == 'skipped' && steps.first.outputs.x == null",
+             "run": "y"},
+        ]}
+        self.executor.execute_step.return_value = _step_result("Second")
+        self.run_job()
+
+        self.assertEqual(self.executor.execute_step.call_args.args[0], "Second")
+
+    def test_condition_that_cannot_be_decided_fails_the_step_and_the_run(self):
+        self.workflow = {"steps": [
+            {"name": "Compare", "if": "inputs.environment > 3", "run": "x"},
+            {"name": "After", "run": "y"},
+        ]}
+        posted = self.run_job(self.job(environment="production"))
+
+        self.assertEqual(posted["status"], "failed")
+        self.executor.execute_step.assert_not_called()
+        end = next(e for e in self.events("step_end") if e["index"] == 1)
+        self.assertEqual(end["status"], "failed")
+        self.assertIn("numbers", end["decision"]["error"])
+        line = self.publisher.publish_line.call_args_list[0]
+        self.assertEqual((line.args[1], line.kwargs["step_index"]), ("stderr", 1))
+
+    def test_condition_error_respects_continue_on_error(self):
+        self.workflow = {"steps": [
+            {"name": "Compare", "if": "inputs.missing", "run": "x", "continue_on_error": True},
+            {"name": "After", "run": "y"},
+        ]}
+        self.executor.execute_step.return_value = _step_result("After")
+        posted = self.run_job()
+
+        self.assertEqual(posted["status"], "failed")
+        self.assertEqual(self.executor.execute_step.call_count, 1)
+
+    def test_invalid_condition_fails_setup_before_any_step(self):
+        self.workflow = {"steps": [
+            {"name": "A", "run": "x"},
+            {"name": "B", "if": "inputs.environment = 'production'", "run": "y"},
+        ]}
+        posted = self.run_job()
+
+        self.assertEqual(posted["status"], "failed")
+        self.assertIn("step 2 (B): if:", posted["error"])
+        self.executor.execute_step.assert_not_called()
+        self.publisher.publish_plan.assert_not_called()
+
+    def test_condition_must_read_an_earlier_step(self):
+        self.workflow = {"steps": [
+            {"name": "A", "if": "steps.later.outputs.x == 1", "run": "x"},
+            {"id": "later", "name": "B", "run": "y"},
+        ]}
+        posted = self.run_job()
+
+        self.assertIn("no earlier step has id: later", posted["error"])
+        self.executor.execute_step.assert_not_called()
+
+    def test_duplicate_step_ids_fail_setup(self):
+        self.workflow = {"steps": [
+            {"id": "same", "name": "A", "run": "x"}, {"id": "same", "name": "B", "run": "y"},
+        ]}
+        self.assertIn("more than one step", self.run_job()["error"])
+
+    def test_secret_variables_and_password_fields_are_refused(self):
+        self.runner.secrets_client.variables = {"API_KEY": "s3cr3t-value"}
+        self.runner.secrets_client.secret_names = {"API_KEY"}
+        self.workflow = {"steps": [{"name": "A", "if": "vars.API_KEY != null", "run": "x"}]}
+        self.assertEqual(self.run_job()["status"], "failed")
+        self.executor.execute_step.assert_not_called()
+
+        job = _build_job(top_level_extra={"form_data": {"pw": "hunter2!"}, "secret_fields": ["pw"]})
+        self.workflow = {"steps": [{"name": "A", "if": "inputs.pw != null", "run": "x"}]}
+        self.assertEqual(self.run_job(job)["status"], "failed")
+        self.executor.execute_step.assert_not_called()
+
+    def test_decision_values_are_masked(self):
+        self.runner.secrets_client.variables = {"REGION": "us-east-1"}
+        self.secrets.side_effect = lambda *a, **k: masking.set_active(["us-east-1"]) or {}
+        self.workflow = {"steps": [{"name": "A", "if": "vars.REGION == 'eu'", "run": "x"}]}
+        self.run_job()
+
+        (end,) = self.skipped()
+        self.assertEqual(end["decision"]["values"], {"vars.REGION": "***"})
+
+
 class LocalSourceTests(ProcessJobHarness):
     def _local_job(self, files):
         job = _build_job()

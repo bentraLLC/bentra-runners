@@ -23,6 +23,7 @@ class SecretsClient:
         # every variable by env name with "Treat as JSON" values parsed.
         self.secret_values: tuple = ()
         self.variables: dict = {}
+        self.secret_names: set = set()  # env names of the secret ones
 
     def fetch_run_secrets(self, run_id: str) -> dict[str, str]:
         """Return `{ENV_KEY: value}` for the run. Keys are uppercased for env injection.
@@ -57,6 +58,7 @@ class SecretsClient:
         env: dict[str, str] = {}
         typed: dict = {}
         secrets: list[str] = []
+        secret_names: set = set()
         for entry in variables:
             key = entry.get("key") if isinstance(entry, dict) else None
             if not isinstance(key, str) or not key:
@@ -68,6 +70,8 @@ class SecretsClient:
             env[name] = raw if typed[name] is raw else json.dumps(typed[name], separators=(",", ":"))
             if entry.get("is_secret"):
                 secrets.extend({raw, env[name]})
+                secret_names.add(name)
+        self.secret_names = secret_names
         self.secret_values = mask_values(secrets)
         self.variables = typed
         return env

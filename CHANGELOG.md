@@ -7,6 +7,31 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-11-13
+
+### Added
+- **`if:` on steps**, GitHub Actions syntax: a step runs only when its condition is true.
+  `==  !=  <  <=  >  >=  &&  ||  !`, `'text'`, numbers, `true`/`false`/`null`,
+  `inputs.<field>`, `vars.<NAME>`, `steps.<id>.outputs.<name>`, `steps.<id>.outcome` /
+  `.conclusion`, `contains()`, `startsWith()`, `endsWith()`; `${{ }}` is optional. Stricter
+  than GitHub: the result must be true or false, values are never converted (`'3' == 3` is
+  false), text compares case-sensitively, `<` `>` need numbers. A reference with no value is
+  `null`. Secret variables and password fields are refused.
+  Every `if:` is checked when the run starts: a syntax error, a reference to a step that is
+  not earlier, or a duplicate step `id` fails "Set up job" before any step runs. A condition
+  that cannot be decided fails its step. A skipped step is reported `skipped` with its
+  `decision` (`{expression, result, values}`, masked) on `step_end`; a step that ran carries
+  the decision too.
+- **Outputs for bash steps**: a step writes to `$BENTRA_OUTPUT_FILE`, either one JSON object
+  or `name=value` lines (a value keeps its type when it reads as JSON). With an `id`, later
+  steps read them as `steps.<id>.outputs.<name>` in `if:`, in a module step's inputs and in
+  `$BENTRA_STEP_OUTPUTS`. Reported on `step_end.outputs`, masked. A file that can't be read
+  fails the step.
+
+### Changed
+- `$BENTRA_STEP_OUTPUTS` is set for every bash step, not only in workflows with module steps.
+- A workflow whose steps were all skipped by their conditions succeeds.
+
 ## [0.18.1] - 2026-11-13
 
 ### Fixed
