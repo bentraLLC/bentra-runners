@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-11-14
+
+### Changed
+- **Objects and nested lists reach a step as JSON.** An input or form answer that is an
+  object, or a list holding objects or lists, is exported to its environment variable as
+  compact JSON text (`{"region":"eu","replicas":2}`). Before, an object was exported as an
+  empty string. A list of plain values is still comma-joined (booleans as `true` / `false`),
+  and an object of only booleans still exports its true keys. `bento_inputs.json` is
+  unchanged: it always holds the typed value. Used by JSON inputs on a job run.
+
 ## [0.21.0] - 2026-11-14
 
 ### Added
