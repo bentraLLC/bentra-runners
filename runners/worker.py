@@ -1475,6 +1475,9 @@ class WorkflowRunner:
         # Beside the workspace, not inside it: steps must not be able to edit a package.
         self._modules_dir = tempfile.mkdtemp(prefix="modules_")
         modules = module_step.ModuleSteps(self._module_manager, job, self._modules_dir)
+        for note in job.get("prepared_environments") or []:
+            for line in note.get("lines") or []:
+                log(str(line))
         error = modules.prepare(log, BuildContext(
             variables=dict(executor.openbao_secrets),
             secret_names=frozenset(self.secrets_client.secret_names),
@@ -1984,6 +1987,10 @@ def parse_args():
                       help='Run the jobs the claimer hands over, without the pool token.')
     role.add_argument('--run-job', action='store_true',
                       help='Internal: run one job read from stdin (the executor\'s child).')
+    role.add_argument('--prepare-env', action='store_true',
+                      help='Internal: plan or build one module environment read from stdin.')
+    role.add_argument('--cache-keeper', action='store_true',
+                      help='Write the sealed environment cache (its own container, no token).')
     parser.add_argument('--once', action='store_true',
                         help='With --claimer/--executor: one job, then exit (one-job pods).')
     return parser.parse_args()
@@ -2020,7 +2027,48 @@ def run_executor(once: bool) -> int:
     if BENTRA_RUNNER_TOKEN:
         logger.error("The executor must not have BENTRA_RUNNER_TOKEN; only the claimer holds it")
         return EXIT_INFRASTRUCTURE
-    return handoff.Supervisor(handoff.run_job_in_child).serve(once=once)
+    import sealing
+    from env_prepare import EnvPreparer
+
+    # With a sealed cache, its locks are taken now, before any job has run, and held for
+    # this container's life: a step must never find them free (sealing.py).
+    sealer = None
+    if sealing.SEALED_DIR is not None:
+        try:
+            sealer = sealing.Sealer.open()
+        except sealing.SealError as exc:
+            logger.error(f"The sealed cache is configured but can't be used: {exc}")
+            return EXIT_INFRASTRUCTURE
+    preparer = EnvPreparer(handoff.STATE_DIR, handoff.kill_everything_else, sealer)
+    return handoff.Supervisor(handoff.run_job_in_child, prepare=preparer.prepare).serve(once=once)
+
+
+def run_cache_keeper() -> int:
+    """The sealed cache's only writer (sealing.py): its own container, no token."""
+    import sealing
+
+    if BENTRA_RUNNER_TOKEN:
+        logger.error("The cache keeper must not have BENTRA_RUNNER_TOKEN")
+        return EXIT_INFRASTRUCTURE
+    if sealing.SEALED_DIR is None:
+        logger.error("BENTRA_SEALED_CACHE is not set")
+        return EXIT_INFRASTRUCTURE
+    signal.signal(signal.SIGTERM, _request_stop)
+    sealing.Keeper(sealing.SEALED_DIR).run_forever(stop=lambda: _stopping.is_set())
+    return EXIT_SUCCESS
+
+
+def prepare_env_from_stdin() -> int:
+    """Plan or build one module environment (the executor's child, env_prepare.py)."""
+    import env_prepare
+
+    try:
+        payload = json.loads(sys.stdin.read())
+    except json.JSONDecodeError as e:
+        logger.error(f"The request handed over is not valid JSON: {e}")
+        return EXIT_INFRASTRUCTURE
+    runner = WorkflowRunner()
+    return env_prepare.run_child(payload, BENTRA_API_URL, runner._session, runner.secrets_client)
 
 
 def run_job_from_stdin() -> int:
@@ -2102,14 +2150,19 @@ def main():
         logger.info(f"Exiting with code: {_exit}")
         sys.exit(_exit)
 
+    args = parse_args()
+    if args.cache_keeper:  # talks to nothing but its own volumes
+        _print_banner(__version__, "cache keeper")
+        sys.exit(run_cache_keeper())
     if not BENTRA_API_URL:
         logger.error("BENTRA_API_URL is not configured")
         sys.exit(EXIT_INFRASTRUCTURE)
-    args = parse_args()
     if args.run_job:
         sys.exit(run_job_from_stdin())
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
+    if args.prepare_env:
+        sys.exit(prepare_env_from_stdin())
     if args.claimer:
         _print_banner(__version__, "claimer")
         sys.exit(run_claimer(args.once))

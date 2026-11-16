@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/bentrallc/runner
-  tag: "0.23.0"
+  tag: "0.24.0"
   pullPolicy: IfNotPresent
 
 # imagePullSecrets: for private registry mirrors (enterprise / airgap)
@@ -57,6 +57,32 @@ claimer:
 
 executor:
   uid: 1001
+
+# Module environments kept across jobs (runners/sealing.py). A third container, the only one
+# that can write the cache, stores each environment the executor built before a job's own
+# process started; the executor reads it and can't change it. Deployment pods only: a KEDA
+# one-job pod builds its environments itself.
+cache:
+  enabled: true
+  uid: 1002
+  # Change it to make every runner in the pool build its environments again.
+  epoch: ""
+  # The cache's emptyDir: it lasts as long as the pod.
+  sealedSize: "10Gi"
+  # The oldest environments are dropped past this (bytes; 6 GiB). One environment may be up
+  # to 3 GiB, so keep this at least 3 GiB under sealedSize.
+  sealedBytes: "6442450944"
+  # A ReadWriteMany PVC in place of the emptyDir: environments survive pod restarts and are
+  # shared by every runner pod of this release. Its filesystem must support flock; on one
+  # that doesn't, cached environments are not used.
+  existingClaim: ""
+  resources:
+    requests:
+      memory: "32Mi"
+      cpu: "20m"
+    limits:
+      memory: "256Mi"
+      cpu: "500m"
 
 # The executor's resources (it runs the steps).
 resources:

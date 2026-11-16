@@ -68,6 +68,31 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.events, ["claim", "run:job-0", "claim", "run:job-1",
                                        "claim", "run:job-2", "claim"])
 
+    def test_prepare_runs_before_the_job_and_can_change_what_it_gets(self):
+        seen = []
+
+        def prepare(job, cleanup):
+            (self.workspace / "from-prepare").write_text("x")
+            cleanup()  # what a build leaves is wiped before the job's own process
+            self.events.append(f"prepare:{job['job_id']}")
+            return {**job, "prepared_environments": [{"key": "k"}]}
+
+        def run_job(job):
+            seen.append((job["prepared_environments"], list(self.workspace.iterdir())))
+            return self.run_job(job)
+
+        supervisor = handoff.Supervisor(
+            run_job, self.handoff_dir, self.state_dir, wipe_dirs=(self.workspace,),
+            sleep=lambda s: time.sleep(0.01), prepare=prepare)
+        claimer = self.claimer()
+        thread, _ = self.serve_in_background(supervisor)
+        while claimer.run_once():
+            pass
+        claimer.stop()
+        thread.join(5)
+        self.assertEqual(self.events[:3], ["claim", "prepare:job-0", "run:job-0"])
+        self.assertEqual(seen[0], ([{"key": "k"}], []))
+
     def test_an_instant_job_does_not_stall_the_claimer(self):
         claimer = self.claimer()
         thread, _ = self.serve_in_background(self.supervisor(lambda job: 0))

@@ -100,8 +100,15 @@ then its PID-1 supervisor kills every other process in the container and wipes
 `/workspace`, `/tmp` and the home directory before it releases the handoff lock, so nothing
 one job left behind sees the next. Terraform and OpenTofu versions install into the wiped
 home (`TFENV_CONFIG_DIR`, `TOFUENV_CONFIG_DIR`; the versions the image ships are linked in,
-not downloaded); module environments are built per job; snapshot archives stay cached in
-`/cache` (re-hashed on every use).
+not downloaded); snapshot archives stay cached in `/cache` (re-hashed on every use).
+
+Module environments are kept across jobs in `/sealed`, which only a third container, the
+cache keeper (uid 1002, no token, never runs workflow or module code), can write
+(`runners/sealing.py`). The supervisor builds a missing environment before the job's own
+process starts, kills what the build left running, and has the keeper copy it; the executor
+reads the cache and can't change it. `cache.epoch` in the chart values rebuilds everything;
+`cache.existingClaim` shares the cache between pods. Without the cache (KEDA one-job pods,
+Docker and local modes, `cache.enabled: false`) environments are built per job.
 
 ## What the image provides
 
@@ -128,7 +135,7 @@ For system packages, certificates or tools every job needs, build your own image
 one and set `image.repository` / `image.tag`:
 
 ```dockerfile
-FROM ghcr.io/bentrallc/runner:0.23.0
+FROM ghcr.io/bentrallc/runner:0.24.0
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
     && rm -rf /var/lib/apt/lists/*
@@ -137,7 +144,7 @@ RUN update-ca-certificates
 USER appuser
 ```
 
-Keep the users (uid 1000 and 1001), `/app` and the entrypoint as they are.
+Keep the users (uid 1000, 1001 and 1002), `/app` and the entrypoint as they are.
 
 ---
 

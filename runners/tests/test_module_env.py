@@ -395,3 +395,63 @@ def test_build_variables_need_a_workflow(setup):
     with pytest.raises(ModuleError, match="names no workflow"):
         prepare(manager, registry.add(files(**{"module.yaml": text})), tmp_path,
                 build=BuildContext())
+
+
+# -- the sealed cache ---------------------------------------------------------------
+
+def seal_as_the_keeper_would(tmp_path) -> Path:
+    """Move the one built environment into a sealed directory and wipe the job's copy."""
+    import sealing
+
+    (metadata,) = environments(tmp_path)
+    key = metadata.parent.name
+    sealed = tmp_path / "sealed" / "environments"
+    sealed.mkdir(parents=True)
+    sealing.copy_tree(metadata.parent, sealed / key, 10 ** 9)
+    (sealed / key / "sealed.json").write_text(json.dumps({"key": key, "bytes": 1,
+                                                          "sealed_at": 1}))
+    shutil.rmtree(tmp_path / "cache")
+    os.chmod(sealed, 0o555)  # as the executor sees it: readable, not writable
+    return sealed / key
+
+
+def test_a_sealed_directory_this_process_can_write_is_not_trusted(setup):
+    registry, _manager, tmp_path = setup
+    planted = tmp_path / "sealed" / "environments"
+    planted.mkdir(parents=True)
+    manager = ModuleManager(API, registry, cache_dir=str(tmp_path / "cache"),
+                            sealed_dir=tmp_path / "sealed")
+    assert manager._sealed is None
+    assert ModuleManager(API, registry, cache_dir=str(tmp_path / "cache"))._sealed is None
+
+
+def test_a_sealed_environment_is_used_in_place_of_a_build(setup):
+    registry, _manager, tmp_path = setup
+    lock = registry.add(files())
+    before = _manager.plan(JOB, lock, str(tmp_path / "p0"), BuildContext())
+    assert before["needs_environment"] and not before["sealed"]
+    prepare(_manager, lock, tmp_path)
+    sealed = seal_as_the_keeper_would(tmp_path)
+    manager = ModuleManager(API, registry, cache_dir=str(tmp_path / "cache"),
+                            sealed_dir=tmp_path / "sealed")
+    assert manager.plan(JOB, lock, str(tmp_path / "p1"), BuildContext()) == {
+        **before, "sealed": True}
+    lines = []
+    outputs = run(prepare(manager, lock, tmp_path, job="next", log=lines.append))
+    assert setup_runs(tmp_path) == 1
+    assert any("using its cached environment" in line for line in lines)
+    local = tmp_path / "cache" / "environments" / sealed.name
+    assert local.is_symlink() and os.path.realpath(local) == os.path.realpath(sealed)
+    assert outputs["tool"] == str(local / "environment" / "bin" / "demo-tool")
+    assert len(manager._in_use) == 1  # held against eviction while the job runs
+
+
+def test_plan_runs_no_module_code(setup):
+    registry, manager, tmp_path = setup
+    plan = manager.plan(JOB, registry.add(files()), str(tmp_path / "p"), BuildContext())
+    assert plan["label"] == "demo 1.0.0" and len(plan["key"]) == 64
+    assert setup_runs(tmp_path) == 0
+    nothing = registry.add({"module.yaml": manifest(dependencies="", setup=""),
+                            "actions/run.py": ACTION_PY}, version="2.0.0")
+    assert manager.plan(JOB, nothing, str(tmp_path / "q"), BuildContext()) == {
+        "label": "demo 2.0.0", "key": "", "needs_environment": False, "sealed": False}

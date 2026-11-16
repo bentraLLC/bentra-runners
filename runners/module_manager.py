@@ -12,6 +12,7 @@ what stops a revoked version.
 import hashlib
 import logging
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ import yaml
 
 import capabilities
 import module_env
+import sealing
 from archive_cache import locked, sha256_file
 from http_retry import send_with_retry
 from snapshot_client import SnapshotError, extract
@@ -61,16 +63,43 @@ class PreparedModule:
 
 
 class ModuleManager:
-    def __init__(self, api_url: str, session: requests.Session, cache_dir: str | None = None):
+    def __init__(self, api_url: str, session: requests.Session, cache_dir: str | None = None,
+                 sealed_dir: Path | None = None):
         self._api_url = api_url.rstrip("/")
         self._session = session
         self._cache = Path(cache_dir or DEFAULT_CACHE_DIR)
+        # Sealed environments are used only from a directory this process can't write.
+        sealed = sealing.environments_dir(sealed_dir)
+        self._sealed = sealed if sealing.readable_only(sealed) else None
+        self._in_use = []  # descriptors keeping sealed environments from being evicted
+
+    def plan(self, job_id: str, lock: dict, dest_dir: str,
+             build: module_env.BuildContext) -> dict:
+        """What ``prepare`` would need for this package, without running any of its code:
+        whether it has an environment, that environment's key and whether it is sealed."""
+        label = f"{lock.get('name')} {lock.get('version')}"
+        package_dir, manifest = self._package(job_id, lock, dest_dir, label, logger.info)
+        spec, _executable, needed = self._requirements(lock, manifest, label)
+        key = module_env.environment_key(module_env.fingerprint(spec, build)) if needed else ""
+        return {"label": label, "key": key, "needs_environment": needed,
+                "sealed": bool(key) and self._sealed is not None
+                and module_env.ready(self._sealed / key, key)}
 
     def prepare(self, job_id: str, lock: dict, dest_dir: str, log=logger.info,
                 build: module_env.BuildContext | None = None) -> PreparedModule:
         """Make one pinned package ready to run under ``dest_dir``. ``build`` is what the
         job gives the package's environment build. Raises ModuleError."""
         label = f"{lock.get('name')} {lock.get('version')}"
+        package_dir, manifest = self._package(job_id, lock, dest_dir, label, log)
+        command, env, path = self._runtime(
+            lock, manifest, package_dir, label, log, build or module_env.BuildContext())
+        return PreparedModule(lock["name"], lock["version"], lock["sha256"], package_dir,
+                              manifest, tuple(command), env, tuple(path))
+
+    # -- package ---------------------------------------------------------------------
+
+    def _package(self, job_id: str, lock: dict, dest_dir: str, label: str, log) -> tuple:
+        """(extracted package directory, its manifest)."""
         try:
             archive = self._archive(job_id, lock, log)
             package_dir = os.path.join(dest_dir, lock["sha256"][:16])
@@ -81,13 +110,7 @@ class ModuleManager:
             raise ModuleError(f"Module {label}: {exc}") from exc
         except OSError as exc:
             raise ModuleError(f"Module {label} could not be stored: {exc}") from exc
-        manifest = _read_manifest(package_dir, label)
-        command, env, path = self._runtime(
-            lock, manifest, package_dir, label, log, build or module_env.BuildContext())
-        return PreparedModule(lock["name"], lock["version"], lock["sha256"], package_dir,
-                              manifest, tuple(command), env, tuple(path))
-
-    # -- package ---------------------------------------------------------------------
+        return package_dir, _read_manifest(package_dir, label)
 
     def _archive(self, job_id: str, lock: dict, log) -> Path:
         sha256, size = lock["sha256"], int(lock["size"])
@@ -169,6 +192,20 @@ class ModuleManager:
     def _runtime(self, lock, manifest, package_dir, label, log, build) -> tuple:
         """(argv prefix, extra environment, PATH entries) to run this package's
         entrypoints."""
+        language = manifest["runtime"]["language"]
+        spec, executable, needs_environment = self._requirements(lock, manifest, label)
+        if not needs_environment:
+            return ([executable] if executable else []), {}, ()
+        environment = self._environment(spec, build, package_dir, log)
+        if language == "python":
+            return [environment.python], {}, environment.path
+        if language == "node":
+            return [executable], {"NODE_PATH": environment.node_modules}, environment.path
+        return ([executable] if executable else []), {}, environment.path
+
+    def _requirements(self, lock, manifest, label) -> tuple:
+        """(environment spec, installed interpreter or None, whether an environment is
+        needed). Raises ModuleError when the runner can't run the module's runtime."""
         runtime = manifest["runtime"]
         language = runtime["language"]
         spec = module_env.EnvironmentSpec.from_manifest(label, lock["sha256"], manifest)
@@ -183,16 +220,29 @@ class ModuleManager:
             raise ModuleError(
                 f"Module {label} needs {wanted}. This runner has {capabilities.describe()}."
             )
-        needs_environment = spec.installs_something or (
-            language == "python" and executable is None)
-        if not needs_environment:
-            return ([executable] if executable else []), {}, ()
-        environment = self._environment(spec, build, package_dir, log)
-        if language == "python":
-            return [environment.python], {}, environment.path
-        if language == "node":
-            return [executable], {"NODE_PATH": environment.node_modules}, environment.path
-        return ([executable] if executable else []), {}, environment.path
+        needed = spec.installs_something or (language == "python" and executable is None)
+        return spec, executable, needed
+
+    def _sealed_environment(self, root: Path, key: str) -> bool:
+        """Point ``root`` at the sealed copy of this environment, when there is one. The
+        path stays the one the environment was built at, so everything in it still
+        resolves."""
+        if self._sealed is None:
+            return False
+        sealed = self._sealed / key
+        held = sealing.hold_shared(sealed)  # first, so it can't be evicted under the job
+        if held is None:
+            return False
+        if not module_env.ready(sealed, key):
+            os.close(held)
+            return False
+        self._in_use.append(held)
+        if root.is_symlink():
+            root.unlink()
+        elif root.exists():
+            shutil.rmtree(root)
+        root.symlink_to(sealed)
+        return True
 
     def _environment(self, spec, build, package_dir, log) -> module_env.Environment:
         key = module_env.environment_key(module_env.fingerprint(spec, build))
@@ -200,6 +250,9 @@ class ModuleManager:
         root.parent.mkdir(parents=True, exist_ok=True)
         try:
             with locked(root.parent / f"{key}.lock"):
+                if self._sealed_environment(root, key):
+                    log(f"Module {spec.label}: using its cached environment ({key[:12]})")
+                    return module_env.Environment(root, key)
                 if module_env.ready(root, key):
                     log(f"Module {spec.label}: using its existing environment "
                         f"({key[:12]})")

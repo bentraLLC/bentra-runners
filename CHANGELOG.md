@@ -7,6 +7,41 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-11-15
+
+### Added
+- **Module environments are kept across jobs, in a cache steps can't write** (`sealing.py`,
+  `env_prepare.py`). A third container in a Deployment pod, `cache` (uid 1002, no token,
+  runs no workflow or module code), is the only writer of `/sealed`; the executor mounts it
+  read-only. Before a job's own process starts, the executor's supervisor works out each
+  pinned module's environment key in a child that runs no module code, builds a missing one
+  in another child, kills everything that build left running, and asks the cache container
+  to copy the result under that key. It then wipes the executor's directories. The job
+  finds the environment in the cache ("using its cached environment") and links to it at
+  the path it was built at; later jobs skip the build.
+- The cache container acts on a request only when the supervisor is running and has let go
+  of its `quiet` lock on purpose, which it does only after killing every other process. The
+  supervisor takes both locks when its container starts, before any job, and exits if it
+  can't (the cache container never started, or a lock is never released): a step never
+  finds them free. The lock files are on a volume of the pod's own (`/seal-ctl`). A request
+  a step writes, or one left by a container that died, is ignored. It copies
+  directories, files and links only (links as links), refuses an environment whose metadata
+  is for another key or that is over `BENTRA_SEALED_ENV_MAX_BYTES`, and drops the oldest
+  environments past `BENTRA_SEALED_CACHE_BYTES` (6 GiB), never one a job has open. The
+  executor uses a sealed environment only from a directory it cannot write.
+- Chart values `cache.enabled`, `cache.epoch` (`BENTRA_CACHE_EPOCH`: change it to rebuild
+  every environment), `cache.sealedSize`, `cache.sealedBytes`, `cache.existingClaim` (a
+  ReadWriteMany PVC shared by the release's pods; the first pod to seal a key wins) and
+  `cache.resources`.
+
+### Notes
+- The cache is optional. A KEDA one-job pod has no cache container and builds per job, as
+  do the Docker orchestrator and local modes; so does any job when the cache is empty, the
+  cache container is not answering, or a copy is refused.
+- An environment built with `dependencies.env` is cached for its workflow only, and is
+  never stored when a secret it was given is found in its files.
+- Terraform / OpenTofu versions outside the image are still downloaded per job.
+
 ## [0.23.0] - 2026-11-15
 
 ### Removed

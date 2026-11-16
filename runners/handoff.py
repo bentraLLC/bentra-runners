@@ -230,8 +230,12 @@ class Supervisor:
     exit code."""
 
     def __init__(self, run_job: Callable[[dict], int], handoff_dir: Path = HANDOFF_DIR,
-                 state_dir: Path = STATE_DIR, wipe_dirs=WIPE_DIRS, sleep=time.sleep):
+                 state_dir: Path = STATE_DIR, wipe_dirs=WIPE_DIRS, sleep=time.sleep,
+                 prepare: Callable[[dict, Callable[[], None]], dict] | None = None):
         self._run_job = run_job
+        # Runs before the job's process, with the cleanup to call between its own steps
+        # (env_prepare.py: module environments for the sealed cache).
+        self._prepare = prepare
         self._ctl_path, self._state = control_dir(handoff_dir), state_dir
         self._ctl = None
         self._wipe_dirs = (*wipe_dirs, state_dir)
@@ -266,6 +270,8 @@ class Supervisor:
                     last_job = str(job.get("job_id", ""))
                     _write_new(state, ACK_FILE, last_job)
                     try:
+                        if self._prepare is not None:
+                            job = self._prepare(job, self._cleanup)
                         last_code = self._run_job(job)
                     finally:
                         self._cleanup()  # CleanupError: no `done`; the container is replaced

@@ -14,6 +14,11 @@ values, without the keys below. */ -}}
 {{- $claimer := $v.claimer | default dict -}}
 {{- $claimerUid := $claimer.uid | default 1000 -}}
 {{- $executorUid := ($v.executor | default dict).uid | default 1001 -}}
+{{- $cache := $v.cache | default dict -}}
+{{- $cacheUid := $cache.uid | default 1002 -}}
+{{- /* The keeper never exits, so a one-job pod (which must complete) has none. */ -}}
+{{- $sealed := and (not $once) (ne (toString ($cache.enabled | default true)) "false") -}}
+{{- $cacheResources := $cache.resources | default (dict "requests" (dict "memory" "32Mi" "cpu" "20m") "limits" (dict "memory" "256Mi" "cpu" "500m")) -}}
 {{- $claimerResources := $claimer.resources | default (dict "requests" (dict "memory" "64Mi" "cpu" "50m") "limits" (dict "memory" "256Mi" "cpu" "250m")) -}}
 serviceAccountName: {{ include "bentra-runner.serviceAccountName" $root }}
 terminationGracePeriodSeconds: {{ include "bentra-runner.terminationGracePeriodSeconds" $root }}
@@ -126,6 +131,18 @@ containers:
         value: {{ $claimerUid | quote }}
       - name: BENTRA_SNAPSHOT_CACHE
         value: /cache/snapshots
+      - name: BENTRA_CACHE_EPOCH
+        value: {{ $cache.epoch | default "" | quote }}
+      {{- if $sealed }}
+      # Module environments kept across jobs: read-only here, written only by the cache
+      # container (runners/sealing.py).
+      - name: BENTRA_SEALED_CACHE
+        value: /sealed
+      - name: BENTRA_SEAL_CONTROL_DIR
+        value: /seal-ctl
+      - name: BENTRA_SEAL_REQUEST_DIR
+        value: /seal
+      {{- end }}
       # Terraform / OpenTofu versions install into the wiped home, never into the image. The
       # versions the image ships are linked in at the start of each job (image_tools.py).
       - name: TFENV_CONFIG_DIR
@@ -149,12 +166,63 @@ containers:
         mountPath: /home/runner
       - name: cache
         mountPath: /cache
+      {{- if $sealed }}
+      - name: sealed
+        mountPath: /sealed
+        readOnly: true
+      - name: seal
+        mountPath: /seal
+      - name: seal-ctl
+        mountPath: /seal-ctl
+        readOnly: true
+      {{- end }}
       # Shared memory gets its own emptyDir so the wipe after each job reaches it.
       - name: shm
         mountPath: /dev/shm
       {{- with $v.extraVolumeMounts }}
       {{- toYaml . | nindent 6 }}
       {{- end }}
+  {{- if $sealed }}
+  # The only writer of the sealed cache. No token, no workflow or module code: it copies an
+  # environment the executor's supervisor built before the job started.
+  - name: cache
+    image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+    imagePullPolicy: {{ $v.image.pullPolicy }}
+    command: ["python3", "/app/worker.py", "--cache-keeper"]
+    securityContext:
+      runAsUser: {{ $cacheUid }}
+      runAsGroup: {{ $cacheUid }}
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      {{- toYaml $cacheResources | nindent 6 }}
+    env:
+      - name: LOG_LEVEL
+        value: {{ $v.config.logLevel | quote }}
+      - name: BENTRA_SEALED_CACHE
+        value: /sealed
+      - name: BENTRA_SEAL_REQUEST_DIR
+        value: /seal
+      - name: BENTRA_SEAL_CONTROL_DIR
+        value: /seal-ctl
+      - name: BENTRA_SEAL_SOURCE_DIR
+        value: /workspace/modules/environments
+      - name: BENTRA_SEALED_CACHE_BYTES
+        value: {{ $cache.sealedBytes | default "6442450944" | quote }}
+    volumeMounts:
+      - name: sealed
+        mountPath: /sealed
+      - name: seal-ctl
+        mountPath: /seal-ctl
+      - name: seal
+        mountPath: /seal
+        readOnly: true
+      - name: workspace
+        mountPath: /workspace
+        readOnly: true
+  {{- end }}
 volumes:
   - name: handoff
     emptyDir:
@@ -187,6 +255,23 @@ volumes:
     emptyDir:
       sizeLimit: {{ $v.workspace.cacheSize | default "5Gi" }}
     {{- end }}
+  {{- if $sealed }}
+  - name: seal
+    emptyDir:
+      sizeLimit: 1Mi
+  # The cache's locks: this pod's own, even when the cache volume is shared.
+  - name: seal-ctl
+    emptyDir:
+      sizeLimit: 1Mi
+  - name: sealed
+    {{- if $cache.existingClaim }}
+    persistentVolumeClaim:
+      claimName: {{ $cache.existingClaim }}
+    {{- else }}
+    emptyDir:
+      sizeLimit: {{ $cache.sealedSize | default "10Gi" }}
+    {{- end }}
+  {{- end }}
   {{- with $v.extraVolumes }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
