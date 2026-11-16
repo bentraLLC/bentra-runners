@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import tarfile
@@ -254,13 +255,13 @@ def test_digest_mismatch_with_bentra_is_refused(demo):
 
 
 def test_missing_runtime_names_what_is_needed_and_what_exists(tmp_path):
-    manifest = MANIFEST.replace("{language: bash}", '{language: python, version: ">=99.0"}')
+    manifest = MANIFEST.replace("{language: bash}", '{language: node, version: ">=99.0"}')
     content = package({"module.yaml": manifest, "actions/greet.sh": GREET})
     lock = lock_for(content)
     manager = ModuleManager(API, FakeBentra(content, lock), cache_dir=str(tmp_path / "c"))
     with pytest.raises(ModuleError) as caught:
         manager.prepare(JOB, lock, str(tmp_path / "job"))
-    assert "needs python >=99.0" in str(caught.value)
+    assert "needs node >=99.0" in str(caught.value)
     assert "This runner has python" in str(caught.value)
 
 
@@ -274,6 +275,7 @@ def test_binary_built_for_another_platform(tmp_path):
         manager.prepare(JOB, lock, str(tmp_path / "job"))
 
 
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
 def test_python_dependencies_go_into_their_own_virtualenv(tmp_path):
     manifest = MANIFEST.replace(
         "{language: bash}", '{language: python, version: ">=3.9"}'
@@ -287,14 +289,15 @@ def test_python_dependencies_go_into_their_own_virtualenv(tmp_path):
     bentra = FakeBentra(content, lock)
     manager = ModuleManager(API, bentra, cache_dir=str(tmp_path / "cache"))
     prepared = manager.prepare(JOB, lock, str(tmp_path / "job"))
-    env_dir = tmp_path / "cache" / lock["sha256"] / "env"
+    (root,) = (tmp_path / "cache" / "environments").glob("*/environment")
+    env_dir = root / "venv"
     assert prepared.command == (str(env_dir / "bin" / "python"),)
     outcome = module_contract.run_action(
         prepared, prepared.action("greet"), {"name": "x"}, None, {}, 60, lambda *_: None)
     assert outcome.status == "success", outcome.error
     assert os.path.realpath(outcome.outputs["greeting"]) == os.path.realpath(env_dir)
     assert os.path.realpath(outcome.outputs["greeting"]) != os.path.realpath(sys.prefix)
-    marker = tmp_path / "cache" / lock["sha256"] / ".ready"
+    marker = root.parent / "metadata.json"
     stamp = marker.stat().st_mtime_ns
     manager.prepare(JOB, lock, str(tmp_path / "job2"))  # second job: no reinstall
     assert marker.stat().st_mtime_ns == stamp
@@ -415,14 +418,14 @@ VARIABLES = {"DEMO_TOKEN": "auth-secret-value"}
 
 def test_plan_has_a_prepare_step_and_module_entries():
     plan = step_plan.build_step_plan(
-        {"steps": [{"name": "Echo", "run": "echo hi"}, STEP]}, "/nonexistent")
+        {"steps": [{"name": "Echo", "run": "echo hi"}, STEP]})
     assert [(s["name"], s["kind"]) for s in plan] == [
         ("Set up job", "setup"), ("Prepare modules", "dependency"),
         ("Echo", "workflow"), ("Greet", "module")]
     assert plan[3]["command"] == "demo@1.0.0 greet"
     assert plan[3]["module"] == {"name": "demo", "version": "1.0.0", "action": "greet"}
     assert step_plan.first_workflow_index(plan) == 2
-    bash_only = step_plan.build_step_plan({"steps": [{"name": "Echo", "run": "echo"}]}, "/x")
+    bash_only = step_plan.build_step_plan({"steps": [{"name": "Echo", "run": "echo"}]})
     assert [s["name"] for s in bash_only] == ["Set up job", "Echo"]
 
 

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 from jsonschema import Draft202012Validator
 
-from module_manager import kill_group
+from proc import kill_group
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +106,8 @@ def _write_private(path: str, value) -> None:
 def _environment(module, scratch: str, paths: dict) -> dict:
     env = {name: os.environ[name] for name in PASSTHROUGH_ENV if name in os.environ}
     env.update(module.env)
+    if module.path:
+        env["PATH"] = ":".join([*module.path, env.get("PATH", "")])
     env.update({
         "HOME": scratch,
         "TMPDIR": os.path.join(scratch, "tmp"),

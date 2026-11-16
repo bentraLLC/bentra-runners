@@ -21,9 +21,22 @@ RUN echo "apt refresh: ${APT_REFRESH}" && apt-get update && apt-get upgrade -y -
     unzip \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
-# Workflow steps pip-install their requirements.txt, so pip stays; keep it and its build
-# tooling current (the base image's setuptools/wheel carry known CVEs).
+# pip stays for steps that call it; keep it and its build tooling current (the base image's
+# setuptools/wheel carry known CVEs).
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel
+
+# uv: what workflow steps and module environments use for Python versions, virtual
+# environments and packages. More interpreters than the base image's 3.12 are installed
+# here and put on PATH, where uv finds them without a download; any other version is
+# downloaded by uv when a step or module asks for it.
+COPY --from=ghcr.io/astral-sh/uv:0.12.9 /uv /uvx /usr/local/bin/
+ARG EXTRA_PYTHON_VERSIONS="3.13 3.14"
+RUN UV_PYTHON_INSTALL_DIR=/opt/uv/python uv python install --no-bin ${EXTRA_PYTHON_VERSIONS} \
+    && for version in ${EXTRA_PYTHON_VERSIONS}; do \
+         ln -s "$(UV_PYTHON_INSTALL_DIR=/opt/uv/python uv python find --managed-python "${version}")" \
+               "/usr/local/bin/python${version}"; \
+       done \
+    && rm -rf /root/.cache/uv
 
 # Node.js LTS for module actions written in JavaScript (docs: runners/modules). Copied from
 # the official image rather than added as an apt source.
@@ -47,7 +60,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
 FROM kubectl AS terraform
 
 # Install tfenv for Terraform version management
-RUN git clone --depth=1 https://github.com/tfutils/tfenv.git /opt/tfenv && \
+RUN git clone --depth=1 --branch v3.2.2 https://github.com/tfutils/tfenv.git /opt/tfenv && \
     ln -s /opt/tfenv/bin/* /usr/local/bin/
 
 # Pre-install common Terraform versions for faster workflow execution
@@ -58,7 +71,7 @@ RUN tfenv install 1.5.5 && \
 FROM terraform AS opentofu
 
 # Install tofuenv for OpenTofu version management
-RUN git clone --depth=1 https://github.com/tofuutils/tofuenv.git /opt/tofuenv && \
+RUN git clone --depth=1 --branch v1.0.7 https://github.com/tofuutils/tofuenv.git /opt/tofuenv && \
     ln -s /opt/tofuenv/bin/* /usr/local/bin/
 
 # Pre-install common OpenTofu versions
@@ -99,7 +112,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # Copy application code last (changes most frequently)
-COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py handoff.py github_dispatch.py github_client.py github_step.py capabilities.py module_expressions.py module_manager.py module_contract.py module_step.py module_auth.py conditions.py step_outputs.py approval_step.py ./
+COPY --chown=appuser:appuser worker.py metrics.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py handoff.py step_env.py image_tools.py github_dispatch.py github_client.py github_step.py capabilities.py proc.py module_env.py module_expressions.py module_manager.py module_contract.py module_step.py module_auth.py conditions.py step_outputs.py approval_step.py ./
 
 # Switch to non-root user for security
 USER appuser

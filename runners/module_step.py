@@ -122,12 +122,13 @@ class ModuleSteps:
         self._prepared: dict = {}
         self.outputs: dict = {}  # step id -> outputs
 
-    def prepare(self, log) -> str:
-        """Fetch, verify and ready every pinned package. "" or the reason it can't run."""
+    def prepare(self, log, build=None) -> str:
+        """Fetch, verify and ready every pinned package (``build``: what the job gives
+        their environment builds). "" or the reason it can't run."""
         try:
             for lock in self._job.get("modules") or []:
                 self._prepared[(lock["name"], lock["version"])] = self._manager.prepare(
-                    str(self._job["job_id"]), lock, self._packages_dir, log=log)
+                    str(self._job["job_id"]), lock, self._packages_dir, log=log, build=build)
         except ModuleError as exc:
             return str(exc)
         except KeyError as exc:

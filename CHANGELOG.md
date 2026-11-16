@@ -7,6 +7,62 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-11-15
+
+### Removed
+- **The runner no longer installs a workflow's dependencies.** `requirements.txt` and
+  `package.json` in the working directory are not installed any more (they used to run
+  `pip install -r requirements.txt` and `npm install --production` before the first step,
+  and again after an approval). The "Install Python dependencies" / "Install Node.js
+  dependencies" steps are gone from the plan. A workflow installs what it needs in a step:
+  `uv venv && uv pip install -r requirements.txt`, `npm ci`. When one of those files is
+  there and no step mentions it, "Set up job" prints a line saying so.
+
+### Added
+- **uv in the image**, with Python 3.13 and 3.14 beside the base image's 3.12, all on
+  `PATH`. `uv venv --python 3.13` uses the image's interpreter without a download; any
+  other version is downloaded by uv when a step asks for it.
+- **Steps can install tools without root.** A step's `PATH` starts with `$HOME/.local/bin`
+  and `$HOME/.npm-global/bin`, npm's global prefix is `$HOME/.npm-global`, and
+  `UV_LINK_MODE=copy`. `uv tool install`, `uv pip install`, `npm install -g` and installers
+  that take a user prefix work on the read-only image; what they install is gone after the
+  job, like everything else in the home directory.
+- **Module environments are built with uv** (`module_env.py`). A Python module's
+  `runtime.version` no longer has to match a Python in the image: uv installs it into the
+  module's environment. `dependencies.file` is installed with `uv pip install` (Node:
+  `npm ci`, as before).
+- **`setup` in module.yaml.** A bash script run once, after the dependency install, when the
+  environment is built: in the module's directory, with the environment active. What it
+  installs into the environment (`$BENTRA_ENV_DIR/bin`, the virtual environment's `bin`) is
+  on the action's `PATH`. Bash and binary modules can have one.
+- **`dependencies.env` in module.yaml.** The names of the run's variables and secrets the
+  build receives (a private package index, a token). The build gets nothing else from the
+  run: its environment is an allowlist plus those names, with its own home and temp
+  directories that are deleted afterwards. If a secret it was given is found in the
+  environment's files, the build fails and the environment is discarded. Actions never
+  receive these variables.
+- **Environment fingerprints.** An environment is identified by the package digest, the
+  runtime, the platform, the runner version, `BENTRA_CACHE_EPOCH` and its scope: every
+  workflow on the runner for a module without `dependencies.env`, one workflow for a module
+  with it. It is ready once its `metadata.json` (names only, never values) is written; a
+  failed build leaves nothing. In a claimer/executor pod environments are still built per
+  job (the workspace is wiped); the build is what changed, not yet where it is kept.
+
+### Changed
+- Job directories are created under `BENTRA_WORKSPACE_DIR` (the chart sets `/workspace`),
+  not the temp directory, so a step's `.venv` or `node_modules` uses the workspace volume.
+- The Terraform and OpenTofu versions shipped in the image are usable in a claimer/executor
+  pod again: they are linked into the job's tfenv / tofuenv directories at the start of each
+  job instead of being downloaded every time (`image_tools.py`).
+- A step whose `tools:` version can't be installed or selected now fails; it used to run
+  with whatever version was active. A version counts as installed only on an exact match.
+- tfenv and tofuenv are pinned (v3.2.2, v1.0.7).
+- Module build output reaches the run's log line by line, not as the last 200 lines after
+  the install ends.
+
+### Fixed
+- A bash module that declared `dependencies.file` ran `npm ci`.
+
 ## [0.22.0] - 2026-11-14
 
 ### Changed

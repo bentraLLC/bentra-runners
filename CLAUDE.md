@@ -16,7 +16,7 @@ bentra-runners/
 │   ├── worker.py                 Main runner: polls jobs, prepares the version (snapshot or files), executes workflow steps
 │   ├── orchestrator.py           Docker orchestrator: spawns ephemeral worker containers (no runner token; it heartbeats them)
 │   ├── handoff.py                Claimer/executor split: the runner token never reaches a step (audit H2)
-│   ├── Dockerfile                Worker image (Python 3.11-slim + kubectl + tfenv/tofuenv)
+│   ├── Dockerfile                Worker image (Python 3.12-slim, uv, Node 22, kubectl, tfenv/tofuenv)
 │   ├── Dockerfile.orchestrator   Orchestrator image (lightweight, no IaC tooling)
 │   ├── kubernetes_deployment/    Supporting K8s manifests (RBAC, pushgateway); runners deploy only via the Helm chart
 │   ├── deploy.sh                 Build + deploy to a Kind cluster
@@ -51,7 +51,7 @@ export BENTRA_RUNNER_TOKEN=rnr_...
 ```bash
 cd runners
 python3 -m venv .venv && source .venv/bin/activate
-pip install pytest -r requirements.txt -r tests/requirements.txt
+pip install pytest uv -r requirements.txt
 python -m pytest tests/ -v
 ```
 Run a single test: `python -m pytest tests/test_worker_vcs_auth.py -v` or `-k <name>`.

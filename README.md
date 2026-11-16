@@ -99,8 +99,45 @@ executor (uid 1001, no token, read-only root filesystem) runs the job in a child
 then its PID-1 supervisor kills every other process in the container and wipes
 `/workspace`, `/tmp` and the home directory before it releases the handoff lock, so nothing
 one job left behind sees the next. Terraform and OpenTofu versions install into the wiped
-home (`TFENV_CONFIG_DIR`, `TOFUENV_CONFIG_DIR`); module packages are re-installed per job;
-snapshot archives stay cached in `/cache` (re-hashed on every use).
+home (`TFENV_CONFIG_DIR`, `TOFUENV_CONFIG_DIR`; the versions the image ships are linked in,
+not downloaded); module environments are built per job; snapshot archives stay cached in
+`/cache` (re-hashed on every use).
+
+## What the image provides
+
+Python 3.12, 3.13 and 3.14, `uv`, Node.js 22 with npm, git, curl, jq, kubectl, and
+Terraform / OpenTofu through `tools:` in workflow.yml. The runner installs nothing else for
+a workflow: its steps do, as the non-root step user, into the job's own directories.
+
+```yaml
+steps:
+  - name: Set up Python
+    run: |
+      uv venv --python 3.13
+      uv pip install -r requirements.txt
+  - name: Run
+    run: .venv/bin/python main.py
+```
+
+`uv tool install <tool>`, `npm install -g <package>` and installers that take a user prefix
+put commands on the step's `PATH` (`$HOME/.local/bin`, `$HOME/.npm-global/bin`). Variables
+and secrets are in every step's environment, so a private index is
+`UV_INDEX_URL` / `NPM_CONFIG_REGISTRY` set as a workflow variable.
+
+For system packages, certificates or tools every job needs, build your own image from this
+one and set `image.repository` / `image.tag`:
+
+```dockerfile
+FROM ghcr.io/bentrallc/runner:0.23.0
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
+    && rm -rf /var/lib/apt/lists/*
+COPY corp-root-ca.crt /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+USER appuser
+```
+
+Keep the users (uid 1000 and 1001), `/app` and the entrypoint as they are.
 
 ---
 

@@ -44,7 +44,6 @@ def _mock_executor():
     executor = MagicMock()
     executor.timeout = 1800
     executor.setup_workflow_tools.return_value = {"errors": []}
-    executor.install_dependencies.return_value = []
     executor.execute_step.return_value = {
         "name": "Init",
         "status": "success",
@@ -250,7 +249,6 @@ class SetupFailureLogPublishingTests(unittest.TestCase):
         self.assertEqual(posted["status"], "failed")
         self.assertIn("Secret fetch failed", posted["error"])
         # Secrets are part of "Set up job": nothing after setup may run.
-        executor.install_dependencies.assert_not_called()
         executor.execute_step.assert_not_called()
 
         published = [c.args for c in publisher.publish_line.call_args_list]

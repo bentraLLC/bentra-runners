@@ -114,7 +114,7 @@ class StepPlanTests(unittest.TestCase):
     def test_dispatch_step_planned_with_its_own_kind(self):
         workflow = {"steps": [{"name": "Check", "run": "true"}, _step(continue_on_error=True)]}
         workflow["steps"][1]["continue_on_error"] = True
-        plan = build_step_plan(workflow, "/nonexistent")
+        plan = build_step_plan(workflow)
         self.assertEqual(plan[2]["kind"], KIND_GITHUB_DISPATCH)
         self.assertEqual(plan[2]["command"], "github: acme/platform deploy.yml@main")
         self.assertTrue(plan[2]["continue_on_error"])

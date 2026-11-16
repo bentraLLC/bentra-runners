@@ -29,19 +29,23 @@ from step_plan import (
 )
 from form_values import env_value
 from input_env import input_env_name
+from step_env import uninstalled_dependency_notices, user_install_env
 import github_dispatch
 from github_client import GitHubClient, TokenProvider
 from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
 from control_plane_health import ConnectivityTracker
 import approval_step
 import capabilities
+import image_tools
 import conditions
 import masking
 import module_expressions
 import module_step
 import step_outputs
 from masking import mask, mask_steps
-from module_manager import ModuleManager, default_cache_dir, kill_group
+from module_env import BuildContext
+from module_manager import ModuleManager, default_cache_dir
+from proc import kill_group
 from snapshot_client import SnapshotClient, SnapshotError, default_cache
 from vcs_credentials_client import VCSCredentialsClient
 
@@ -74,6 +78,10 @@ LOG_STREAMING_ENABLED = os.environ.get('LOG_STREAMING_ENABLED', 'true').lower() 
 
 # Workflow definition path when the job doesn't name one (must match the control plane).
 DEFAULT_WORKFLOW_FILE_PATH = "workflow.yml"
+
+# Where job workspaces are created. A step's .venv and node_modules land here, so the chart
+# points it at the workspace volume rather than the smaller tmp one. Unset: the temp dir.
+WORKSPACE_ROOT = os.environ.get("BENTRA_WORKSPACE_DIR") or None
 
 # Every step runs under a strict shell: any failing command (including inside a
 # pipe) fails the step, so a workflow can't silently continue past an error.
@@ -251,6 +259,13 @@ class StructuredLogger:
         self.logger.warning(self._format_log("SECURITY", f"Security: {event}", security_entry))
 
 
+def _version_listed(listing: str, version) -> bool:
+    """Whether `tfenv list` / `tofuenv list` output has exactly this version: its lines
+    look like "* 1.5.5 (set by ...)" or "  1.6.0"."""
+    wanted = str(version)
+    return any(line.replace("*", " ").split()[:1] == [wanted] for line in listing.splitlines())
+
+
 class ToolVersionManager:
     """Manages tool version switching using version managers (tfenv, tofuenv)"""
 
@@ -285,7 +300,7 @@ class ToolVersionManager:
                 timeout=10
             )
 
-            if version not in result.stdout:
+            if not _version_listed(result.stdout, version):
                 logger.info(f"Installing Terraform {version}")
                 install_result = subprocess.run(
                     [self.tfenv_path, "install", version],
@@ -346,7 +361,7 @@ class ToolVersionManager:
                 timeout=10
             )
 
-            if version not in result.stdout:
+            if not _version_listed(result.stdout, version):
                 logger.info(f"Installing OpenTofu {version}")
                 install_result = subprocess.run(
                     [self.tofuenv_path, "install", version],
@@ -539,6 +554,7 @@ class WorkflowExecutor:
     def _prepare_environment(self):
         """Prepare environment variables from form data"""
         env = child_env_base()
+        env.update(user_install_env(env))
 
         # Inject BENTO_ system vars
         env['BENTO_EXECUTION_ID'] = str(self.execution_id or '')
@@ -680,7 +696,7 @@ class WorkflowExecutor:
         $BENTRA_OUTPUT_FILE becomes its outputs. ``decision`` is its ``if:`` result."""
         step_config = step_config or {}
         logger.info(f"Executing step: {step_name}")
-        self._apply_step_tool_versions(step_config)
+        tool_error = self._apply_step_tool_versions(step_config)
 
         step_result = {
             "name": step_name,
@@ -709,9 +725,13 @@ class WorkflowExecutor:
         descriptor, output_path = tempfile.mkstemp(prefix="step_output_")
         os.close(descriptor)
         try:
-            self._run_step_process(
-                step_name, step_command, step_index, step_timeout, step_result, output_path)
-            self._collect_outputs(step_config, output_path, step_result)
+            if tool_error:
+                self._fail_before_running(step_result, tool_error)
+            else:
+                self._run_step_process(
+                    step_name, step_command, step_index, step_timeout, step_result,
+                    output_path)
+                self._collect_outputs(step_config, output_path, step_result)
         except Exception as e:
             step_result["status"] = "failed"
             step_result["exit_code"] = -1
@@ -744,6 +764,15 @@ class WorkflowExecutor:
         self._publish_event(event)
         return step_result
 
+    def _fail_before_running(self, step_result, problem):
+        step_result["status"] = "failed"
+        step_result["exit_code"] = -1
+        step_result["stderr"] = problem
+        logger.error(f"Step '{step_result['name']}' not run: {problem}")
+        if self.log_publisher is not None:
+            self.log_publisher.publish_line(
+                step_result["name"], "stderr", problem, step_index=step_result["index"])
+
     def _collect_outputs(self, step_config, output_path, step_result):
         """Read the step's output file. A file that can't be read fails a step that
         otherwise succeeded; a step that already failed keeps its own failure."""
@@ -766,13 +795,19 @@ class WorkflowExecutor:
             self.step_outputs[step_id] = outputs
 
     def _apply_step_tool_versions(self, step_config):
+        """Switch to the step's tool versions. Returns what went wrong, or None."""
         tools = step_config.get("tools") or {}
-        if "terraform_version" in tools:
-            self.tool_manager.set_terraform_version(tools["terraform_version"])
-            self.logger.audit("tool_version_set", tool="terraform", version=tools["terraform_version"], scope="step")
-        if "opentofu_version" in tools:
-            self.tool_manager.set_opentofu_version(tools["opentofu_version"])
-            self.logger.audit("tool_version_set", tool="opentofu", version=tools["opentofu_version"], scope="step")
+        switches = (
+            ("terraform", "terraform_version", self.tool_manager.set_terraform_version),
+            ("opentofu", "opentofu_version", self.tool_manager.set_opentofu_version),
+        )
+        for tool, key, switch in switches:
+            if key not in tools:
+                continue
+            if not switch(tools[key]):
+                return f"Could not switch to {tool} {tools[key]}"
+            self.logger.audit("tool_version_set", tool=tool, version=tools[key], scope="step")
+        return None
 
     def _audit_step_start(self, step_name, step_command, step_timeout):
         import hashlib
@@ -895,41 +930,6 @@ class WorkflowExecutor:
             step_result["status"] = "failed"
             step_result["failed_by_check"] = failed["name"]
             logger.error(f"Step '{step_result['name']}' failed by check '{failed['name']}'")
-
-    def install_dependencies(self, first_index=1):
-        """Install Python and Node.js dependencies if requirements files exist.
-        Steps are numbered from ``first_index`` to match the reported plan."""
-        results = []
-        index = first_index
-
-        # Install Python dependencies
-        requirements_file = Path(self.workspace_dir) / "requirements.txt"
-        if requirements_file.exists():
-            logger.info("Installing Python dependencies from requirements.txt")
-            result = self.execute_step(
-                "Install Python dependencies",
-                "pip install --no-cache-dir -r requirements.txt",
-                step_index=index, step_kind=KIND_DEPENDENCY,
-            )
-            results.append(result)
-            index += 1
-            if result["status"] != "success":
-                return results  # Stop if pip install fails
-
-        # Install Node.js dependencies
-        package_json = Path(self.workspace_dir) / "package.json"
-        if package_json.exists():
-            logger.info("Installing Node.js dependencies from package.json")
-            result = self.execute_step(
-                "Install Node.js dependencies",
-                "npm install --production",
-                step_index=index, step_kind=KIND_DEPENDENCY,
-            )
-            results.append(result)
-            if result["status"] != "success":
-                return results  # Stop if npm install fails
-
-        return results
 
 
 def _fail(result: dict, error: str) -> None:
@@ -1218,15 +1218,16 @@ class WorkflowRunner:
             execution_logger.audit("workflow_received", attempt_number=1)
             _publish_event(log_publisher, _step_start_event(0, SETUP_STEP_NAME, "setup"))
 
-            workspace_dir = tempfile.mkdtemp(prefix="workflow_")
+            if WORKSPACE_ROOT:
+                os.makedirs(WORKSPACE_ROOT, exist_ok=True)
+            workspace_dir = tempfile.mkdtemp(prefix="workflow_", dir=WORKSPACE_ROOT)
             logger.info(f"Created workspace: {workspace_dir}")
 
             workflow_file_path = self._prepare_workspace(job, workspace_dir, execution_logger, result)
             if workflow_file_path is None:
                 return
 
-            # Steps, dependency installs and the bento_* files all live in the working
-            # directory; the rest of the repository is reachable from it (../tools).
+            # Steps and the bento_* files live in the working directory; the rest of the repository is reachable from it (../tools).
             working_directory = (job.get("source") or {}).get("working_directory")
             run_dir = _run_directory(workspace_dir, working_directory)
             if run_dir is None:
@@ -1261,13 +1262,7 @@ class WorkflowRunner:
                 return
 
             first_index = first_workflow_index(plan)
-            dependency_steps = executor.install_dependencies(first_index=1)
-            result["steps"].extend(dependency_steps)
-            if any(step["status"] != "success" for step in dependency_steps):
-                result["error"] = "Dependency installation failed"
-                result["status"] = "failed"
-                result["failed_step_index"] = _last_index(dependency_steps)
-            elif not self._prepare_modules(executor, workflow, plan, job, workspace_dir,
+            if not self._prepare_modules(executor, workflow, plan, job, workspace_dir,
                                            log_publisher, result):
                 pass  # the failed "Prepare modules" step is already in the result
             else:
@@ -1365,9 +1360,8 @@ class WorkflowRunner:
     def _load_and_plan(self, workspace_dir, workflow_file_path, log_publisher, result, job=None,
                        run_dir=None):
         """Parse the workflow YAML, build the step plan and submit it to Bentra.
-        ``workflow_file_path`` is relative to the workspace; dependency manifests are looked
-        for in ``run_dir`` (the working directory). Returns (workflow, plan) or None on
-        failure / veto."""
+        ``workflow_file_path`` is relative to the workspace. Returns (workflow, plan) or
+        None on failure / veto."""
         workflow = self.load_workflow(workspace_dir, workflow_file_path)
         if not workflow:
             _fail(result, f"Failed to load or parse workflow YAML file at '{workflow_file_path}'")
@@ -1410,9 +1404,7 @@ class WorkflowRunner:
         if condition_error:
             _fail(result, f"Invalid workflow YAML format: {condition_error}")
             return None
-        plan = build_step_plan(
-            workflow, run_dir or workspace_dir, publish_datasets=bool(declarations)
-        )
+        plan = build_step_plan(workflow, publish_datasets=bool(declarations))
         if log_publisher is not None:
             ok, reason = log_publisher.publish_plan(
                 plan,
@@ -1473,7 +1465,7 @@ class WorkflowRunner:
 
         def log(message):
             messages.append(message)
-            logger.info(message)
+            logger.info(masking.mask(message, masking.active()))
             if log_publisher is not None:
                 log_publisher.publish_line(name, "stdout", message, step_index=index)
 
@@ -1483,7 +1475,11 @@ class WorkflowRunner:
         # Beside the workspace, not inside it: steps must not be able to edit a package.
         self._modules_dir = tempfile.mkdtemp(prefix="modules_")
         modules = module_step.ModuleSteps(self._module_manager, job, self._modules_dir)
-        error = modules.prepare(log)
+        error = modules.prepare(log, BuildContext(
+            variables=dict(executor.openbao_secrets),
+            secret_names=frozenset(self.secrets_client.secret_names),
+            workflow_id=str(job.get("workflow_id") or ""),
+        ))
         status = "failed" if error else "success"
         result["steps"].append({
             "name": name, "index": index, "status": status, "stdout": "\n".join(messages),
@@ -1528,12 +1524,18 @@ class WorkflowRunner:
 
     def _finish_setup(self, executor, job_id, log_publisher, result):
         """Tool versions + run secrets close out the "Set up job" step."""
+        image_tools.link_image_tools()
         tool_setup_result = executor.setup_workflow_tools()
         if tool_setup_result["errors"]:
             result["tool_setup"] = tool_setup_result
             _fail(result, f"Tool setup failed: {', '.join(tool_setup_result['errors'])}")
             return False
         result["tool_versions"] = tool_setup_result
+        for notice in uninstalled_dependency_notices(
+                str(executor.workspace_dir), executor.workflow_config.get("steps") or []):
+            logger.warning(notice)
+            if log_publisher is not None:
+                log_publisher.publish_line(SETUP_STEP_NAME, "stderr", notice, step_index=0)
 
         # Resolved variables come from Bentra, scoped to this run. The runner
         # never contacts the secret store directly.

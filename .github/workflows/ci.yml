@@ -37,7 +37,7 @@ jobs:
           cache-dependency-path: runners/requirements.txt
 
       - name: Install dependencies
-        run: pip install pytest -r runners/requirements.txt
+        run: pip install pytest uv -r runners/requirements.txt
 
       - name: Run tests
         run: python -m pytest runners/tests/ -v

@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/bentrallc/runner
-  tag: "0.22.0"
+  tag: "0.23.0"
   pullPolicy: IfNotPresent
 
 # imagePullSecrets: for private registry mirrors (enterprise / airgap)
@@ -67,8 +67,9 @@ resources:
     memory: "2Gi"
     cpu: "2000m"
 
-# The executor's writable space. /workspace (job directories, module packages), /tmp and the
-# home directory are emptyDirs wiped after every job. Snapshot archives (encrypted as Bentra
+# The executor's writable space. /workspace (job directories and what steps install into
+# them, module packages), /tmp and the home directory (user-level installs: uv tools, npm
+# global packages, extra Python versions) are emptyDirs wiped after every job. Snapshot archives (encrypted as Bentra
 # stores them) are cached across jobs in /cache, re-hashed on every use.
 workspace:
   size: "5Gi"

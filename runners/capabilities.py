@@ -94,5 +94,8 @@ def _probe(language: str, commands, arguments) -> list[str]:
     return sorted(found, key=_key)
 
 
-def _key(version: str) -> tuple:
+def version_key(version: str) -> tuple:
     return tuple(int(part) for part in version.split(".")[:3])
+
+
+_key = version_key

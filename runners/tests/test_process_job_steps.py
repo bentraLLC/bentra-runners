@@ -58,14 +58,12 @@ class SetupStepAndPlanTests(ProcessJobHarness):
             lambda p: order.append(f"{p['type']}:{p['index']}")
         )
         self.publisher.publish_plan.side_effect = lambda plan, **_kw: order.append("plan") or (True, "")
-        self.executor.install_dependencies.side_effect = lambda **k: order.append("deps") or []
 
         self.run_job()
 
         self.assertEqual(order[:2], ["step_start:0", "snapshot"])
         self.assertEqual(order.index("plan"), 2)
         self.assertLess(order.index("secrets"), order.index("step_end:0"))
-        self.assertLess(order.index("step_end:0"), order.index("deps"))
 
     def test_plan_contains_setup_and_workflow_steps(self):
         self.run_job()
@@ -79,7 +77,6 @@ class SetupStepAndPlanTests(ProcessJobHarness):
         kwargs = self.executor.execute_step.call_args.kwargs
         self.assertEqual(kwargs["step_index"], 1)
         self.assertEqual(kwargs["step_kind"], "workflow")
-        self.executor.install_dependencies.assert_called_once_with(first_index=1)
 
     def test_setup_end_is_success(self):
         self.run_job()

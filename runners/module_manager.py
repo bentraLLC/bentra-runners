@@ -1,9 +1,10 @@
 """Fetch, verify and prepare the module packages a job pins.
 
 A package is identified by its sha256. The verified archive is cached by digest and
-re-hashed every time it is used; it is extracted fresh for each job. A package's
-dependencies are installed once per digest into its own directory (a virtualenv for
-Python, node_modules for Node), never into the runner's interpreter.
+re-hashed every time it is used; it is extracted fresh for each job. What a package
+declares (its Python version, dependencies, setup script) is built into an environment of
+its own (module_env.py), never into the runner's interpreter, and reused while its
+fingerprint matches.
 
 Bentra is asked about every pinned package on every job, cached or not: that request is
 what stops a revoked version.
@@ -11,8 +12,6 @@ what stops a revoked version.
 import hashlib
 import logging
 import os
-import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +21,7 @@ import requests
 import yaml
 
 import capabilities
+import module_env
 from archive_cache import locked, sha256_file
 from http_retry import send_with_retry
 from snapshot_client import SnapshotError, extract
@@ -30,9 +30,7 @@ logger = logging.getLogger(__name__)
 
 MANIFEST_NAMES = ("module.yaml", "module.yml")
 ARCHIVE_NAME = "package.tar.gz"
-READY_MARKER = ".ready"
 DEFAULT_CACHE_DIR = os.environ.get("BENTRA_MODULE_CACHE", "/workspace/modules")
-PREPARE_TIMEOUT = int(os.environ.get("BENTRA_MODULE_PREPARE_TIMEOUT", 900))
 SUPPORTED_API_VERSIONS = ("bentra/v1",)
 
 
@@ -49,6 +47,7 @@ class PreparedModule:
     manifest: dict
     command: tuple  # argv prefix: the entrypoint path is appended
     env: dict = field(default_factory=dict)
+    path: tuple = ()  # directories put in front of the action's PATH
 
     def action(self, name: str) -> dict | None:
         return next((a for a in self.manifest.get("actions", []) if a.get("name") == name),
@@ -67,8 +66,10 @@ class ModuleManager:
         self._session = session
         self._cache = Path(cache_dir or DEFAULT_CACHE_DIR)
 
-    def prepare(self, job_id: str, lock: dict, dest_dir: str, log=logger.info) -> PreparedModule:
-        """Make one pinned package ready to run under ``dest_dir``. Raises ModuleError."""
+    def prepare(self, job_id: str, lock: dict, dest_dir: str, log=logger.info,
+                build: module_env.BuildContext | None = None) -> PreparedModule:
+        """Make one pinned package ready to run under ``dest_dir``. ``build`` is what the
+        job gives the package's environment build. Raises ModuleError."""
         label = f"{lock.get('name')} {lock.get('version')}"
         try:
             archive = self._archive(job_id, lock, log)
@@ -81,9 +82,10 @@ class ModuleManager:
         except OSError as exc:
             raise ModuleError(f"Module {label} could not be stored: {exc}") from exc
         manifest = _read_manifest(package_dir, label)
-        command, env = self._runtime(lock, manifest, package_dir, label, log)
+        command, env, path = self._runtime(
+            lock, manifest, package_dir, label, log, build or module_env.BuildContext())
         return PreparedModule(lock["name"], lock["version"], lock["sha256"], package_dir,
-                              manifest, tuple(command), env)
+                              manifest, tuple(command), env, tuple(path))
 
     # -- package ---------------------------------------------------------------------
 
@@ -107,9 +109,6 @@ class ModuleManager:
                     f"(sha256 {sha256[:12]})")
                 return target
             target.unlink(missing_ok=True)
-            # A changed package means its prepared dependencies can't be trusted either.
-            shutil.rmtree(folder / "env", ignore_errors=True)
-            (folder / READY_MARKER).unlink(missing_ok=True)
             self._download(self._absolute(info.get("url")), target, size, sha256)
             log(f"Module {lock['name']} {lock['version']}: downloaded and verified "
                 f"(sha256 {sha256[:12]})")
@@ -167,100 +166,58 @@ class ModuleManager:
 
     # -- runtime ---------------------------------------------------------------------
 
-    def _runtime(self, lock, manifest, package_dir, label, log) -> tuple[list, dict]:
-        """(argv prefix, extra environment) to run this package's entrypoints."""
+    def _runtime(self, lock, manifest, package_dir, label, log, build) -> tuple:
+        """(argv prefix, extra environment, PATH entries) to run this package's
+        entrypoints."""
         runtime = manifest["runtime"]
         language = runtime["language"]
+        spec = module_env.EnvironmentSpec.from_manifest(label, lock["sha256"], manifest)
+        executable = None
         if language == "binary":
-            return _binary_runtime(runtime, label)
-        executable = capabilities.executable_for(language, runtime.get("version", ""))
-        if executable is None:
+            _check_platform(runtime, label)
+        else:
+            executable = capabilities.executable_for(language, runtime.get("version", ""))
+        # A Python the image doesn't have is installed by uv, into the environment.
+        if executable is None and language not in ("binary", "python"):
             wanted = f"{language} {runtime.get('version', '')}".strip()
             raise ModuleError(
                 f"Module {label} needs {wanted}. This runner has {capabilities.describe()}."
             )
-        dependency_file = (manifest.get("dependencies") or {}).get("file")
-        if not dependency_file:
-            return [executable], {}
-        env_dir = self._cache / lock["sha256"] / "env"
-        with locked(env_dir.parent):
-            marker = env_dir.parent / READY_MARKER
-            if not marker.exists():
-                shutil.rmtree(env_dir, ignore_errors=True)
-                log(f"Module {label}: installing dependencies from {dependency_file}")
-                installer = _install_python if language == "python" else _install_node
-                installer(executable, env_dir, os.path.join(package_dir, dependency_file),
-                          label, log)
-                marker.write_text(executable)
+        needs_environment = spec.installs_something or (
+            language == "python" and executable is None)
+        if not needs_environment:
+            return ([executable] if executable else []), {}, ()
+        environment = self._environment(spec, build, package_dir, log)
         if language == "python":
-            return [str(env_dir / "bin" / "python")], {}
-        return [executable], {"NODE_PATH": str(env_dir / "node_modules")}
+            return [environment.python], {}, environment.path
+        if language == "node":
+            return [executable], {"NODE_PATH": environment.node_modules}, environment.path
+        return ([executable] if executable else []), {}, environment.path
+
+    def _environment(self, spec, build, package_dir, log) -> module_env.Environment:
+        key = module_env.environment_key(module_env.fingerprint(spec, build))
+        root = self._cache / "environments" / key
+        root.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with locked(root.parent / f"{key}.lock"):
+                if module_env.ready(root, key):
+                    log(f"Module {spec.label}: using its existing environment "
+                        f"({key[:12]})")
+                    return module_env.Environment(root, key)
+                log(f"Module {spec.label}: building its environment ({key[:12]})")
+                return module_env.build(spec, build, package_dir, root, log)
+        except module_env.BuildError as exc:
+            raise ModuleError(str(exc)) from exc
+        except OSError as exc:
+            raise ModuleError(
+                f"Module {spec.label}: its environment could not be stored: {exc}") from exc
 
 
-def _binary_runtime(runtime: dict, label: str) -> tuple[list, dict]:
+def _check_platform(runtime: dict, label: str) -> None:
     here = capabilities.platform_name()
     if here not in runtime.get("platforms", []):
         built = ", ".join(runtime.get("platforms", []))
         raise ModuleError(f"Module {label} is built for {built}. This runner is {here}.")
-    return [], {}
-
-
-def _install_python(executable, env_dir: Path, requirements: str, label, log) -> None:
-    _run([executable, "-m", "venv", str(env_dir)], label, log)
-    _run([str(env_dir / "bin" / "python"), "-m", "pip", "install", "--no-input",
-          "--disable-pip-version-check", "-r", requirements], label, log)
-
-
-def _install_node(executable, env_dir: Path, package_json: str, label, log) -> None:
-    npm = shutil.which("npm")
-    if npm is None:
-        raise ModuleError(f"Module {label} needs npm to install its dependencies.")
-    env_dir.mkdir(parents=True, exist_ok=True)
-    source = Path(package_json).parent
-    for name in ("package.json", "package-lock.json", "npm-shrinkwrap.json"):
-        if (source / name).exists():
-            shutil.copy(source / name, env_dir / name)
-    _run([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], label, log, cwd=str(env_dir))
-
-
-def _run(command, label, log, cwd=None) -> None:
-    """An install command, its output going to the job log. Raises ModuleError."""
-    try:
-        process = subprocess.Popen(
-            command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise ModuleError(f"Module {label}: could not start {command[0]}: {exc}") from exc
-    try:
-        output, _ = process.communicate(timeout=PREPARE_TIMEOUT)
-    except subprocess.TimeoutExpired as exc:
-        kill_group(process)
-        raise ModuleError(
-            f"Module {label}: installing dependencies took longer than {PREPARE_TIMEOUT}s."
-        ) from exc
-    for line in (output or "").splitlines()[-200:]:
-        log(line)
-    if process.returncode != 0:
-        raise ModuleError(
-            f"Module {label}: installing dependencies failed (exit {process.returncode})."
-        )
-
-
-def kill_group(process, grace: float = 10.0) -> None:
-    """Stop a process started with start_new_session and everything it spawned."""
-    import signal
-
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(process.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            return
-        try:
-            process.wait(timeout=grace)
-            return
-        except subprocess.TimeoutExpired:
-            continue
 
 
 def _read_manifest(package_dir: str, label: str) -> dict:

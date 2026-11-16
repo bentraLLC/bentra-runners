@@ -119,11 +119,15 @@ containers:
         value: /home/runner
       - name: TMPDIR
         value: /tmp
+      # Job directories (and a step's .venv or node_modules) go on the workspace volume.
+      - name: BENTRA_WORKSPACE_DIR
+        value: /workspace
       - name: BENTRA_CLAIMER_UID
         value: {{ $claimerUid | quote }}
       - name: BENTRA_SNAPSHOT_CACHE
         value: /cache/snapshots
-      # Terraform / OpenTofu versions install into the wiped home, never into the image.
+      # Terraform / OpenTofu versions install into the wiped home, never into the image. The
+      # versions the image ships are linked in at the start of each job (image_tools.py).
       - name: TFENV_CONFIG_DIR
         value: /home/runner/.tfenv
       - name: TOFUENV_CONFIG_DIR

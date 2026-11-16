@@ -27,7 +27,7 @@ The worker polls `GET /api/v1/runner/jobs/next/` — returns HTTP 200 (job paylo
 - **`runners/step_plan.py`** - Builds the step plan reported to Bentra: index 0 "Set up job", then dependency installs, then `workflow.yml` steps
 - **`runners/checks.py`** - Parses `::bentra-check …::message` output lines into `Check` events
 - **`runners/orchestrator.py`** - Docker orchestrator: polls API, spawns sibling worker containers via Docker SDK, maintains job queue and replica cap
-- **`runners/Dockerfile`** - Worker image: Python 3.11-slim + kubectl + tfenv + tofuenv. Pre-installs Terraform 1.5.5, OpenTofu 1.6.0/1.7.0/latest. Runs as non-root (uid 1000)
+- **`runners/Dockerfile`** - Worker image: Python 3.12-slim + uv (Python 3.13, 3.14) + Node 22 + kubectl + tfenv + tofuenv. Pre-installs Terraform 1.5.5, OpenTofu 1.6.0/1.7.0/latest. Runs as non-root (uid 1000)
 - **`runners/Dockerfile.orchestrator`** - Orchestrator image: python:3.11-slim + requests + docker SDK only (~150MB)
 - **`runners/secrets_client.py`** - Fetches resolved variables for the current run from the Bentra API (`/runs/<id>/secrets/`). Runners never contact OpenBao; Bentra resolves collections + workflow/process variables server-side and scopes them to a RUNNING run held by this pool
 - **`runners/snapshot_client.py`** - Downloads a repository version's snapshot (`/runs/<job>/snapshot/`), verifies size + sha256, extracts only regular files at safe paths

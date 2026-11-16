@@ -54,7 +54,9 @@ class PrepareEnvironmentTests(unittest.TestCase):
         env = executor._prepare_environment()
         self.assertEqual(env["REGION"], "eu-west-1")
         self.assertNotIn("BASH_ENV", env)
-        self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
+        # Only the user-level install directories are added in front of the runner's PATH.
+        self.assertTrue(env["PATH"].endswith(os.environ["PATH"]))
+        self.assertNotIn("/tmp", env["PATH"].split(":"))
         self.assertNotIn("MY-FIELD", env)
         self.assertEqual(env["ENV"], "prod")
 

@@ -2,7 +2,7 @@
 # release exists.
 
 # Copies vendored inside pip itself (pip/_vendor): the latest pip still ships these versions.
-# They only affect pip's own downloads when a workflow installs its requirements.txt.
+# They only affect pip's own downloads when a step calls pip.
 CVE-2025-47273
 CVE-2026-97687
 CVE-2026-97689

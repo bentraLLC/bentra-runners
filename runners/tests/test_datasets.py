@@ -39,7 +39,7 @@ class DeclarationTests(unittest.TestCase):
 
     def test_plan_appends_publish_step_after_workflow_steps(self):
         workflow = {"steps": [{"name": "Export", "run": "x"}]}
-        plan = build_step_plan(workflow, tempfile.gettempdir(), publish_datasets=True)
+        plan = build_step_plan(workflow, publish_datasets=True)
         self.assertEqual([s["kind"] for s in plan], ["setup", "workflow", KIND_OUTPUTS])
         self.assertEqual(first_workflow_index(plan), 1)
 
