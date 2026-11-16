@@ -135,7 +135,7 @@ For system packages, certificates or tools every job needs, build your own image
 one and set `image.repository` / `image.tag`:
 
 ```dockerfile
-FROM ghcr.io/bentrallc/runner:0.24.0
+FROM ghcr.io/bentrallc/runner:0.24.1
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
     && rm -rf /var/lib/apt/lists/*

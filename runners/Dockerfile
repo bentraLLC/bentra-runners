@@ -28,7 +28,9 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel
 # uv: what workflow steps and module environments use for Python versions, virtual
 # environments and packages. More interpreters than the base image's 3.12 are installed
 # here and put on PATH, where uv finds them without a download; any other version is
-# downloaded by uv when a step or module asks for it.
+# downloaded by uv when a step or module asks for it. These interpreters come with a pip
+# older than the base image's (its vendored certifi fails the image scan); uv installs into
+# them and into their virtual environments, so that pip is removed.
 COPY --from=ghcr.io/astral-sh/uv:0.12.9 /uv /uvx /usr/local/bin/
 ARG EXTRA_PYTHON_VERSIONS="3.13 3.14"
 RUN UV_PYTHON_INSTALL_DIR=/opt/uv/python uv python install --no-bin ${EXTRA_PYTHON_VERSIONS} \
@@ -36,6 +38,9 @@ RUN UV_PYTHON_INSTALL_DIR=/opt/uv/python uv python install --no-bin ${EXTRA_PYTH
          ln -s "$(UV_PYTHON_INSTALL_DIR=/opt/uv/python uv python find --managed-python "${version}")" \
                "/usr/local/bin/python${version}"; \
        done \
+    && rm -rf /opt/uv/python/*/lib/python3.*/site-packages/pip \
+              /opt/uv/python/*/lib/python3.*/site-packages/pip-*.dist-info \
+              /opt/uv/python/*/bin/pip* \
     && rm -rf /root/.cache/uv
 
 # Node.js LTS for module actions written in JavaScript (docs: runners/modules). Copied from

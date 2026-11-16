@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-11-15
+
+0.23.0 and 0.24.0 were never published: their image failed the publish scan. This is the
+first release with everything listed under them.
+
+### Fixed
+- The Python 3.13 and 3.14 interpreters in the image shipped a pip whose vendored certifi
+  has a critical advisory. That pip is removed: packages go into those interpreters'
+  virtual environments with `uv pip install`. The base image's Python 3.12 keeps its pip.
+
 ## [0.24.0] - 2026-11-15
 
 ### Added
