@@ -79,7 +79,9 @@ jobs:
           container="$(docker create zricethezav/gitleaks:v8.21.2 detect --source /repo --redact --no-banner --verbose)"
           trap 'docker rm -f "$container" >/dev/null' EXIT
           docker cp . "$container":/repo
-          docker start -a "$container" | tee /tmp/gitleaks.log
+          # gitleaks reports on stderr; pipefail so its own exit code fails the step.
+          set -o pipefail
+          docker start -a "$container" 2>&1 | tee /tmp/gitleaks.log
           # Prove the scan saw the repository: an empty directory also "passes".
           grep -q "commits scanned" /tmp/gitleaks.log
 
