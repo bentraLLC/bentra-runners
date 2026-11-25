@@ -27,6 +27,10 @@ NONCE_BYTES = 12
 DEFAULT_CACHE_DIR = os.environ.get("BENTRA_SNAPSHOT_CACHE", "/workspace/snapshots")
 # Empty means unset: a chart upgraded with --reuse-values from before 0.14 renders "".
 DEFAULT_CACHE_BYTES = int(os.environ.get("BENTRA_SNAPSHOT_CACHE_BYTES") or 1 << 30)
+# What one archive may unpack to. Bentra builds snapshots and module packages under its own
+# caps; these stop a crafted or corrupted archive from filling the runner's disk.
+MAX_EXTRACT_BYTES = int(os.environ.get("BENTRA_MAX_EXTRACT_BYTES") or 4 << 30)
+MAX_EXTRACT_ENTRIES = int(os.environ.get("BENTRA_MAX_EXTRACT_ENTRIES") or 200_000)
 
 
 class SnapshotError(RuntimeError):
@@ -131,7 +135,16 @@ def extract(archive, dest_dir: str) -> None:
     outside ``dest_dir`` rejects the whole archive before anything is written."""
     try:
         with tarfile.open(fileobj=archive, mode="r:gz") as tar:
-            members = tar.getmembers()
+            members, total = [], 0
+            for member in tar:  # headers only, one at a time: stop at the first excess
+                members.append(member)
+                total += max(member.size, 0)
+                if len(members) > MAX_EXTRACT_ENTRIES:
+                    raise SnapshotError(
+                        f"The archive holds more than {MAX_EXTRACT_ENTRIES} entries")
+                if total > MAX_EXTRACT_BYTES:
+                    raise SnapshotError(
+                        f"The archive unpacks to more than {MAX_EXTRACT_BYTES} bytes")
             for member in members:
                 if not (member.isreg() or member.isdir()):
                     raise SnapshotError(f"Snapshot entry {member.name!r} is not a regular file")

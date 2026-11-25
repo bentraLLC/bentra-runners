@@ -56,10 +56,19 @@ class PreparedModule:
                     None)
 
     def entrypoint(self, action: dict) -> str:
+        """The action's file, which must be inside the package: a manifest can't point the
+        runner at some other file on its disk."""
         if self.manifest["runtime"]["language"] == "binary":
-            return os.path.join(self.package_dir, "bin", capabilities.platform_name(),
-                                action["entrypoint"])
-        return os.path.join(self.package_dir, action["entrypoint"])
+            path = os.path.join(self.package_dir, "bin", capabilities.platform_name(),
+                                str(action["entrypoint"]))
+        else:
+            path = os.path.join(self.package_dir, str(action["entrypoint"]))
+        root = os.path.realpath(self.package_dir)
+        if os.path.commonpath([root, os.path.realpath(path)]) != root:
+            # An OSError: run_action reports it as an action that could not be started.
+            raise PermissionError(
+                f"entrypoint {action['entrypoint']!r} is outside the module's package")
+        return path
 
 
 class ModuleManager:

@@ -4,18 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Bentra workflow runner infrastructure. Contains the worker runner, a Docker orchestrator for local development, Kubernetes manifests, and Helm chart. Workers download the version Bentra published (a checksum-verified snapshot for repository workflows, inline files for Bentra-stored ones), parse its workflow.yml, and execute steps as bash subprocesses.
+Bentra workflow runner infrastructure. Contains the worker runner, a Docker orchestrator (one confined container per job), Kubernetes manifests, and Helm chart. Workers download the version Bentra published (a checksum-verified snapshot for repository workflows, inline files for Bentra-stored ones), parse its workflow.yml, and execute steps as bash subprocesses.
 
 ## Architecture
 
-**Docker (local dev):**
+**Docker:**
 ```
 Bentra API → orchestrator.py (Docker) → ephemeral worker containers (one per job)
 ```
 
 **Kubernetes (production):**
 ```
-Bentra API → KEDA ScaledJob → ephemeral worker pods (one per job)
+Bentra API → claimer container (token) → executor container (no token)
+# Helm chart: a Deployment by default, or a KEDA ScaledJob (one pod per job) with keda.enabled
 ```
 
 The worker polls `GET /api/v1/runner/jobs/next/` — returns HTTP 200 (job payload) or 204 (no job). Jobs are claimed server-side on first return.
@@ -37,7 +38,7 @@ The worker polls `GET /api/v1/runner/jobs/next/` — returns HTTP 200 (job paylo
 
 ## Common Commands
 
-### Docker — Local Dev
+### Docker
 ```bash
 # Build images
 docker build -t bentra-runner:latest runners/
@@ -53,6 +54,7 @@ docker run -d \
   --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -e BENTRA_API_URL=http://host.docker.internal:8000 \
+  -e BENTRA_TLS_VERIFY=false \
   -e BENTRA_RUNNER_TOKEN=rnr_... \
   -e BENTRA_MAX_REPLICAS=5 \
   -e BENTRA_RUNNER_IMAGE=bentra-runner:latest \
@@ -112,7 +114,7 @@ other keys become `details`; escape `,` as `%2C` and `::` as `%3A%3A`.
 ## Worker Modes
 
 - **Claimer + executor** (Helm chart, `handoff.py`): `--claimer` holds `BENTRA_RUNNER_TOKEN`, polls, hands the job to the executor container through `/handoff/ctl` (read-only to the executor) and heartbeats it; `--executor` (uid 1001, no token) is PID 1, runs each job as `worker.py --run-job` (job on stdin), then `kill(-1, SIGKILL)` and wipes `/workspace`, `/tmp`, `/home/runner` and `/executor-state` before releasing the handoff flock. `--once` on both for one-job pods (KEDA ScaledJob). Never give the executor the token: it refuses to start with one.
-- **Prefetched**: Set `BENTRA_PREFETCHED_JOB='{...}'` — used by Docker orchestrator. Worker skips polling and processes the provided job JSON directly, with the job's attempt token only.
+- **Prefetched**: `BENTRA_PREFETCHED_JOB_FILE=/handoff/job.json` — used by the Docker orchestrator, which copies the job in as a file (0400, uid 1000); the worker reads it, deletes it and processes it with the job's attempt token only. `BENTRA_PREFETCHED_JOB='{...}'` (the job in the environment) is still read for older orchestrators; never use it for new code, `docker inspect` shows it.
 - **Ephemeral / continuous**: `python worker.py` / `--continuous` — one process polls and runs steps, so steps can read the token. Local development only.
 
 ## Orchestrator Design
@@ -122,12 +124,14 @@ other keys become `details`; escape `,` as `%2C` and `::` as `%3A%3A`.
 - Monitor thread (daemon): checks container status every 2s, prunes finished containers from tracking
 - Job queue: `queue.Queue(maxsize=MAX_REPLICAS)` — buffers jobs when at capacity
 - Poll throttle: skips polling when `active + queued >= MAX_REPLICAS` to avoid over-claiming jobs
-- Worker containers spawned with `remove=True` (Docker auto-removes on exit), labelled `bentra.managed=orchestrator`
-- Passes job to worker via `BENTRA_PREFETCHED_JOB` environment variable (full JSON); never the runner token
+- Worker containers are confined in `_container_options`: `cap_drop ALL`, `no-new-privileges`, read-only root, memory/CPU/pids limits, init, anonymous volumes for `/workspace`, home and `/handoff`, tmpfs `/tmp`. Never add a host mount or the Docker socket there.
+- Created, given the job file with `put_archive`, then started; labelled `bentra.managed=orchestrator`. The monitor removes them (and their volumes) after reading the exit code: a container that died without reporting (exit code other than 0/1) is reported to Bentra as a failed run, and so is a job that could not be started
+- The monitor thread runs until drain has finished (`_monitor_stop`), not until the shutdown signal: drain depends on it
+- Never the runner token in a worker container
 - Heartbeats each active worker's job every 45s (instance id = container name), since the worker has no token
 
 ## Configuration
 
-Key worker env vars: `BENTRA_API_URL`, `BENTRA_RUNNER_TOKEN`, `BENTRA_RUNNER_NAME`, `BENTRA_RUNNER_LABELS`, `BENTRA_TLS_VERIFY`, `EXECUTION_TIMEOUT` (1800s), `STEP_TIMEOUT` (300s), `LOG_STREAMING_ENABLED`.
+`BENTRA_API_URL` must be `https://` unless `BENTRA_TLS_VERIFY=false` (`control_plane_health.api_url_problem`). Key worker env vars: `BENTRA_API_URL`, `BENTRA_RUNNER_TOKEN`, `BENTRA_RUNNER_NAME`, `BENTRA_RUNNER_LABELS`, `BENTRA_TLS_VERIFY`, `EXECUTION_TIMEOUT` (1800s), `STEP_TIMEOUT` (300s), `LOG_STREAMING_ENABLED`.
 
 Kubernetes config comes from the Helm chart values (`charts/bentra-runner/values.yaml`); the runner token is the chart's Secret, mounted only in the claimer.

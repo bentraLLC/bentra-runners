@@ -44,6 +44,9 @@ spec:
         activationValue: "1"
         url: "{{ .Values.runner.controlPlane }}/api/v1/runner/queue-depth/"
         valueLocation: "count"
+        # Without authMode KEDA sends no credentials at all and ignores the
+        # TriggerAuthentication below.
+        authMode: "bearer"
       authenticationRef:
         name: {{ include "bentra-runner.fullname" . }}-keda-auth
 
@@ -58,6 +61,6 @@ metadata:
 spec:
   secretTargetRef:
     - parameter: bearerToken
-      name: {{ include "bentra-runner.fullname" . }}-secrets
+      name: {{ include "bentra-runner.secretName" . }}
       key: BENTRA_RUNNER_TOKEN
 {{- end }}

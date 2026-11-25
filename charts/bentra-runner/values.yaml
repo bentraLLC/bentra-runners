@@ -1,6 +1,9 @@
 image:
   repository: ghcr.io/bentrallc/runner
-  tag: "0.24.1"
+  tag: "0.25.0"
+  # Pin the exact image, e.g. "sha256:..." (from the release notes or `cosign verify`).
+  # When set, the image is pulled by digest and the tag is ignored.
+  digest: ""
   pullPolicy: IfNotPresent
 
 # imagePullSecrets: for private registry mirrors (enterprise / airgap)
@@ -10,8 +13,11 @@ image:
 imagePullSecrets: []
 
 runner:
-  # Required: RunnerToken from Bentra UI (format: rnr_...)
+  # Required unless existingSecret is set: RunnerToken from Bentra UI (format: rnr_...)
   token: ""
+  # A Secret you manage yourself (External Secrets, Sealed Secrets, CSI driver) with the key
+  # BENTRA_RUNNER_TOKEN. The token then never appears in Helm values or release history.
+  existingSecret: ""
   controlPlane: "https://app.bentralabs.com"
 
 nameOverride: ""
@@ -118,7 +124,8 @@ config:
   stepTimeout: "300"
   logLevel: "INFO"
   logStreamingEnabled: "true"
-  logBatchSize: "10"
+  # Log lines per request to Bentra (at most 1000).
+  logBatchSize: "100"
   logBatchFlushInterval: "0.2"
   # Set to "false" when using self-signed certs or plain HTTP in local dev
   tlsVerify: "true"
@@ -132,8 +139,33 @@ openbao:
   k8sAuthPath: "kubernetes"
   k8sRole: "workflow-runner"
 
+# DEPRECATED (0.25.0): the runner pushes no metrics. Ignored; kept so existing values files
+# keep rendering.
 pushgateway:
   url: ""
+
+# Restrict what runner pods (and so workflow steps) can reach on the network. Off by
+# default because it needs a CNI that enforces NetworkPolicy and because workflows often
+# deploy to private addresses: turn it on and list those in extraEgress.
+networkPolicy:
+  enabled: false
+  # TCP ports allowed to public addresses.
+  egressPorts: [443]
+  # Never reachable on those ports: the cloud metadata endpoint and private ranges.
+  blockedCidrs:
+    - 169.254.0.0/16
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+  # Namespace of the cluster's DNS service: the only place port 53 is allowed to.
+  dnsNamespace: kube-system
+  # Extra NetworkPolicy egress rules, e.g. a private Bentra, a database subnet, or the
+  # Kubernetes API server your workflows run kubectl against:
+  #   extraEgress:
+  #     - to: [{ipBlock: {cidr: 10.20.0.0/16}}]
+  #       ports: [{port: 5432, protocol: TCP}]
+  extraEgress: []
 
 # Pod scheduling — target specific node pools or work around taints
 nodeSelector: {}

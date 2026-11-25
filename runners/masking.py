@@ -17,7 +17,7 @@ def mask_values(secrets) -> tuple:
     """Longest first, each line of a multi-line secret too (output arrives line by line)."""
     pieces = {
         piece
-        for value in secrets
+        for value in (str(v) for v in secrets if v is not None)
         for piece in (value, *value.splitlines())
         if len(piece) >= MIN_SECRET_LENGTH
     }
@@ -33,11 +33,32 @@ def mask(text, values: tuple):
     return text
 
 
+def split_for_masking(text: str, values: tuple) -> tuple:
+    """(what can be sent now, what must wait for more text). For output that arrives in
+    pieces with no line end between them: a secret cut in two by the end of a piece would
+    be masked in neither half, so the end of ``text`` that could be the start of a secret
+    is held back, and a whole secret is never split."""
+    if not values:
+        return text, ""
+    cut = max(0, len(text) - (len(values[0]) - 1))  # values are longest first
+    moved = True
+    while moved:
+        moved = False
+        for value in values:
+            start = text.rfind(value, max(0, cut - len(value) + 1), cut + len(value) - 1)
+            if start != -1 and start < cut < start + len(value):
+                cut, moved = start, True
+    return text[:cut], text[cut:]
+
+
 def mask_steps(steps: list, values: tuple) -> list:
     if not values:
         return steps
     return [
-        {**step, **{k: mask(step[k], values) for k in ("stdout", "stderr", "error") if k in step}}
+        {**step,
+         **{k: mask(step[k], values) for k in ("stdout", "stderr", "error") if k in step},
+         # Check messages and details carry whatever the step printed.
+         **{k: mask_value(step[k], values) for k in ("checks",) if k in step}}
         if isinstance(step, dict) else step
         for step in steps
     ]

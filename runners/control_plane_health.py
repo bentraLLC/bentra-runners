@@ -7,6 +7,7 @@ retrying forever.
 """
 import time
 from typing import Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -130,3 +131,19 @@ class ConnectivityTracker:
         if self._last_status_code is not None:
             return f"HTTP {self._last_status_code}"
         return "unknown failure"
+
+
+def api_url_problem(api_url: str, tls_verify: bool) -> Optional[str]:
+    """Why the runner must not talk to ``api_url``, or None. The runner token and every
+    job's secrets travel on this connection, so plain HTTP is refused unless the operator
+    has already switched TLS verification off (BENTRA_TLS_VERIFY=false, local development)."""
+    parts = urlsplit(api_url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return f"BENTRA_API_URL must be an http(s) URL, not {api_url!r}"
+    if parts.scheme == "http" and tls_verify:
+        return (
+            "BENTRA_API_URL is plain http://, which would send the runner token and job "
+            "secrets unencrypted. Use https://, or for local development only set "
+            "BENTRA_TLS_VERIFY=false"
+        )
+    return None

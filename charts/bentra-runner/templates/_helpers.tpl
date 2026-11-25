@@ -60,6 +60,32 @@ Service account name.
 {{- end }}
 
 {{/*
+The image every container runs: by digest when image.digest is set (the tag is then only a
+label), else by tag.
+*/}}
+{{- define "bentra-runner.image" -}}
+{{- $image := .Values.image -}}
+{{- if $image.digest -}}
+{{- printf "%s@%s" $image.repository $image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $image.repository $image.tag -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The Secret holding BENTRA_RUNNER_TOKEN: one you created (runner.existingSecret) or the
+chart's own.
+*/}}
+{{- define "bentra-runner.secretName" -}}
+{{- $runner := .Values.runner | default dict -}}
+{{- if $runner.existingSecret -}}
+{{- $runner.existingSecret -}}
+{{- else -}}
+{{- printf "%s-secrets" (include "bentra-runner.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Seconds a runner gets after SIGTERM: it stops claiming jobs and finishes the one in progress.
 Default: the workflow timeout + one step timeout + 5 minutes for setup and completion.
 */}}

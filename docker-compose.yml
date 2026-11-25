@@ -26,12 +26,28 @@ services:
       - DOCKER_NETWORK=bentra-runners
       - POLL_INTERVAL=${POLL_INTERVAL:-5}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # What each job's container may use (see SECURITY.md).
+      - BENTRA_WORKER_MEMORY=${BENTRA_WORKER_MEMORY:-2g}
+      - BENTRA_WORKER_CPUS=${BENTRA_WORKER_CPUS:-2}
+      - BENTRA_WORKER_PIDS=${BENTRA_WORKER_PIDS:-1024}
     volumes:
-      # Docker socket mount — allows orchestrator to spawn sibling worker containers
+      # Docker socket mount — allows orchestrator to spawn sibling worker containers.
+      # Whoever can use this socket controls the host: the orchestrator runs no customer
+      # code, and job containers never get the socket.
       - /var/run/docker.sock:/var/run/docker.sock
+    # To run the orchestrator itself without root, give it the socket's group:
+    #   user: "10001"
+    #   group_add: ["<gid of /var/run/docker.sock on the host>"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
     networks:
       - bentra-runners
     restart: unless-stopped
+    # On `docker compose down` the orchestrator finishes the jobs it has claimed first.
+    stop_grace_period: 40m
 
 networks:
   bentra-runners:

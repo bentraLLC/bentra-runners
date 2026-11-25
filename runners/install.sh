@@ -97,10 +97,8 @@ detect_os() {
         # shellcheck source=/dev/null
         source /etc/os-release
         OS_ID="${ID:-unknown}"
-        OS_ID_LIKE="${ID_LIKE:-}"
     else
         OS_ID="unknown"
-        OS_ID_LIKE=""
     fi
 
     if command -v apt-get &>/dev/null; then

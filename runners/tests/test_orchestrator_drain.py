@@ -1,14 +1,10 @@
 """Orchestrator shutdown: jobs already claimed still start, and it waits for workers."""
 import queue
-import sys
 import threading
-import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-sys.modules.setdefault("docker", types.SimpleNamespace(models=MagicMock(), from_env=MagicMock()))
-
-import orchestrator  # noqa: E402
+import orchestrator  # conftest.py provides the Docker SDK stand-in
 
 
 class DrainTests(unittest.TestCase):
@@ -23,6 +19,7 @@ class DrainTests(unittest.TestCase):
         def spawn(job):
             self.spawned.append(job["job_id"])
             self.orch._active[f"worker-{job['job_id']}"] = MagicMock()
+            return True
 
         self.orch._spawn_worker = spawn
 

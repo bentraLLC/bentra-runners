@@ -6,6 +6,7 @@ Bentra does the authoritative validation (it vetoes a bad plan); the runner only
 enough to fail fast and never uploads more than the per-run size limit.
 """
 import json
+import re
 import logging
 import os
 import time
@@ -18,6 +19,7 @@ MAX_BYTES_PER_RUN = 1_048_576  # mirrors Bentra's DATASET_MAX_BYTES_PER_RUN
 UPLOAD_ATTEMPTS = 3
 UPLOAD_TIMEOUT = 30
 PUBLISH_STEP_NAME = "Publish datasets"
+_DATASET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 def declared_datasets(workflow: dict) -> tuple[dict, str]:
@@ -33,6 +35,10 @@ def declared_datasets(workflow: dict) -> tuple[dict, str]:
     if not isinstance(datasets, dict) or not datasets:
         return {}, "'outputs.datasets' must be a non-empty mapping of name -> definition"
     for name, spec in datasets.items():
+        # The name becomes a file name under $BENTRA_DATASETS and a URL segment.
+        if not isinstance(name, str) or not _DATASET_NAME.fullmatch(name):
+            return {}, (f"dataset name {name!r} must be letters, digits, '_' or '-' "
+                        "(at most 64, starting with a letter or digit)")
         if not isinstance(spec, dict) or not isinstance(spec.get("columns"), list):
             return {}, f"dataset '{name}' needs a 'columns' list"
     return datasets, ""

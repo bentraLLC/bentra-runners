@@ -27,3 +27,19 @@ def send_with_retry(send, attempts: int = SETUP_ATTEMPTS):
             if resp.status_code < 500 or attempt == attempts:
                 return resp
         _sleep(2 ** (attempt - 1))
+
+
+# Job credentials the runner adds to its session. `requests` drops Authorization when a
+# redirect leaves the host; it knows nothing about these.
+PRIVATE_HEADERS = ("X-Attempt-Token", "X-Runner-Instance-Id", "X-Runner-Name")
+
+
+class RunnerSession(requests.Session):
+    """A session whose job credentials go to Bentra only: a redirect to another host
+    loses them, exactly as it loses the Authorization header."""
+
+    def rebuild_auth(self, prepared_request, response):
+        super().rebuild_auth(prepared_request, response)
+        if self.should_strip_auth(response.request.url, prepared_request.url):
+            for name in PRIVATE_HEADERS:
+                prepared_request.headers.pop(name, None)
