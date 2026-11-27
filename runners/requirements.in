@@ -5,4 +5,4 @@
 PyYAML==6.0.3
 requests==2.33.0
 jsonschema==4.26.0
-cryptography==50.0.0
+cryptography==50.0.2
