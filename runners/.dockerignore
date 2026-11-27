@@ -1,0 +1,5 @@
+# Only the files the Dockerfiles COPY by name are needed in the build context.
+*
+!*.py
+!requirements.txt
+!requirements-orchestrator.txt

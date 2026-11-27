@@ -125,7 +125,7 @@ def _own_control_dir(path: Path) -> int:
     fd = _open_dir(path)
     if os.fstat(fd).st_uid != os.getuid():
         raise RuntimeError(f"{path} is not owned by the claimer")
-    os.fchmod(fd, 0o755)
+    os.fchmod(fd, 0o755)  # nosec B103: the executor (another uid) must read it, never write
     return fd
 
 

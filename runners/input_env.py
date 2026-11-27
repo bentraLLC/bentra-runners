@@ -66,3 +66,28 @@ def input_env_name(key) -> str | None:
     if name.startswith(_INPUT_ENV_DENY_PREFIXES):
         return None
     return name
+
+
+# Run variables are set by the people who manage a workflow or a variable collection, and
+# operators rely on tool settings among them (PIP_INDEX_URL, HTTPS_PROXY, AWS_PROFILE), so
+# the input list above would be far too strict. These names alone are refused: bash or the
+# dynamic loader runs code because of them before a step's own first command, which would
+# let whoever edits a shared collection run code in every workflow that uses it.
+_VARIABLE_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_VARIABLE_ENV_DENYLIST = frozenset({
+    "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND",
+    "LD_PRELOAD", "LD_AUDIT", "BENTRA_RUNNER_TOKEN",
+})
+_VARIABLE_ENV_DENY_PREFIXES = ("BASH_FUNC_", "BENTRA_PREFETCHED_JOB")
+
+
+def variable_env_name(key) -> str | None:
+    """The env var name a run variable is exported under, or None when it must not
+    become one."""
+    name = str(key)
+    if not _VARIABLE_ENV_NAME.fullmatch(name):
+        return None
+    upper = name.upper()
+    if upper in _VARIABLE_ENV_DENYLIST or upper.startswith(_VARIABLE_ENV_DENY_PREFIXES):
+        return None
+    return name

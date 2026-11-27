@@ -181,6 +181,7 @@ kubernetes_deployment/secret.yaml
 
 # Docker
 *.dockerignore
+!/.dockerignore
 
 # Logs
 *.log

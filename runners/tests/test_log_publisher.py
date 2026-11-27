@@ -19,7 +19,7 @@ def _ok_response(body=None):
 
 
 def _make_publisher(post):
-    with patch.object(lp.requests, "post", post):
+    with patch.object(lp.RunnerSession, "post", post):
         publisher = lp.LogPublisher("https://api", job_id="job-1", headers={}, attempt=1)
     # Stop the background flush thread; tests drain the queue explicitly.
     publisher._stop_event.set()
@@ -39,7 +39,7 @@ class LogPublisherOrderingTests(unittest.TestCase):
         publisher.publish_event({"type": "step_end", "index": 1, "status": "success"})
         publisher.publish_line("B", "stdout", "three", step_index=2)
 
-        with patch.object(lp.requests, "post", post):
+        with patch.object(lp.RunnerSession, "post", post):
             publisher._flush_batch()
 
         bodies = [call.kwargs["json"] for call in post.call_args_list]
@@ -54,14 +54,14 @@ class LogPublisherOrderingTests(unittest.TestCase):
         publisher = _make_publisher(post)
         post.reset_mock()
         publisher.publish_line("Runner", "stderr", "boom")
-        with patch.object(lp.requests, "post", post):
+        with patch.object(lp.RunnerSession, "post", post):
             publisher._flush_batch()
         line = post.call_args.kwargs["json"]["lines"][0]
         self.assertNotIn("step_index", line)
 
     def test_failed_publisher_is_a_noop(self):
         post = MagicMock(side_effect=lp.requests.ConnectionError("down"))
-        with patch.object(lp.requests, "post", post):
+        with patch.object(lp.RunnerSession, "post", post):
             publisher = lp.LogPublisher("https://api", job_id="job-1", headers={})
         publisher.publish_event({"type": "step_start"})
         publisher.publish_line("A", "stdout", "x")
@@ -76,7 +76,7 @@ class PublishPlanTests(unittest.TestCase):
     def test_proceed_true(self):
         post = MagicMock(return_value=_ok_response({"ok": True, "proceed": True}))
         publisher = _make_publisher(post)
-        with patch.object(lp.requests, "post", post):
+        with patch.object(lp.RunnerSession, "post", post):
             ok, reason = publisher.publish_plan(self._plan())
         self.assertTrue(ok)
         self.assertEqual(reason, "")
@@ -89,7 +89,7 @@ class PublishPlanTests(unittest.TestCase):
         resp.raise_for_status.side_effect = lp.requests.HTTPError("400")
         resp.json.return_value = {"ok": False, "proceed": False, "reason": "dupe index"}
         publisher = _make_publisher(MagicMock(return_value=_ok_response()))
-        with patch.object(lp.requests, "post", MagicMock(return_value=resp)):
+        with patch.object(lp.RunnerSession, "post", MagicMock(return_value=resp)):
             ok, reason = publisher.publish_plan(self._plan())
         self.assertFalse(ok)
         self.assertEqual(reason, "dupe index")
@@ -97,7 +97,7 @@ class PublishPlanTests(unittest.TestCase):
     def test_network_error_does_not_proceed(self):
         post = MagicMock(return_value=_ok_response())
         publisher = _make_publisher(post)
-        with patch.object(lp.requests, "post", MagicMock(side_effect=lp.requests.ConnectionError("x"))):
+        with patch.object(lp.RunnerSession, "post", MagicMock(side_effect=lp.requests.ConnectionError("x"))):
             ok, reason = publisher.publish_plan(self._plan())
         self.assertFalse(ok)
         self.assertIn("x", reason)
@@ -107,14 +107,14 @@ class PublishPlanTests(unittest.TestCase):
         publisher = _make_publisher(post)
         post.reset_mock()
         publisher.publish_line("Set up job", "stdout", "cloning", step_index=0)
-        with patch.object(lp.requests, "post", post):
+        with patch.object(lp.RunnerSession, "post", post):
             publisher.publish_plan(self._plan())
         types = [c.kwargs["json"]["type"] for c in post.call_args_list]
         self.assertEqual(types, ["log_batch", "steps_planned"])
 
     def test_failed_publisher_cannot_proceed(self):
         post = MagicMock(side_effect=lp.requests.ConnectionError("down"))
-        with patch.object(lp.requests, "post", post):
+        with patch.object(lp.RunnerSession, "post", post):
             publisher = lp.LogPublisher("https://api", job_id="job-1", headers={})
         ok, reason = publisher.publish_plan(self._plan())
         self.assertFalse(ok)

@@ -11,9 +11,9 @@ Bentra workflow runner — deploy ephemeral workers via Kubernetes (KEDA) or Doc
 
 ---
 
-## Quick Start — Docker (Local Dev)
+## Quick Start — Docker
 
-The Docker orchestrator polls the Bentra API and spawns a fresh worker container per job, up to a configurable concurrency limit.
+The Docker orchestrator polls the Bentra API and spawns a fresh worker container per job, up to a configurable concurrency limit. It holds the runner token; each job's container gets only its job, runs with no capabilities, a read-only root filesystem and memory / CPU / process limits, and is removed when the job ends. Read [SECURITY.md](SECURITY.md) before running it for real workloads: the orchestrator needs the Docker socket, so give it a host of its own.
 
 ```bash
 # 1. Build images
@@ -29,13 +29,20 @@ docker run -d \
   --network bentra-runners \
   --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -e BENTRA_API_URL=http://host.docker.internal:8000 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --stop-timeout 2400 \
+  -e BENTRA_API_URL=https://app.bentralabs.com \
   -e BENTRA_RUNNER_TOKEN=rnr_... \
   -e BENTRA_MAX_REPLICAS=5 \
   -e BENTRA_RUNNER_IMAGE=bentra-runner:latest \
   -e DOCKER_NETWORK=bentra-runners \
   bentra-orchestrator:latest
 ```
+
+`docker stop` lets the orchestrator finish the jobs it has claimed (hence the long stop
+timeout). For a local Bentra over plain HTTP, set `BENTRA_API_URL=http://host.docker.internal:8000`
+and `BENTRA_TLS_VERIFY=false`: without the second, the runner refuses to send its token
+unencrypted. `./dev-docker.sh` does both.
 
 ### Orchestrator environment variables
 
@@ -48,6 +55,12 @@ docker run -d \
 | `BENTRA_RUNNER_NAME` | hostname | Runner name shown in Bentra UI |
 | `BENTRA_RUNNER_LABELS` | `""` | Comma-separated labels for job targeting |
 | `DOCKER_NETWORK` | `bridge` | Docker network worker containers join |
+| `BENTRA_TLS_VERIFY` | `true` | `false` only for local development (allows `http://` and unverified certificates) |
+| `BENTRA_WORKER_MEMORY` | `2g` | Memory limit of each job container (no swap on top) |
+| `BENTRA_WORKER_CPUS` | `2` | CPU limit of each job container |
+| `BENTRA_WORKER_PIDS` | `1024` | Process limit of each job container |
+| `BENTRA_WORKER_TMP_SIZE` | `1g` | Size of each job container's in-memory `/tmp` |
+| `BENTRA_WORKER_READ_ONLY` | `true` | `false` gives job containers a writable root filesystem |
 | `POLL_INTERVAL` | `5` | Seconds between API polls when idle |
 | `LOG_LEVEL` | `INFO` | Logging level |
 
@@ -69,7 +82,7 @@ docker logs -f bentra-orchestrator
 helm install bentra-runner oci://ghcr.io/bentrallc/charts/bentra-runner \
   --set runner.token=rnr_... \
   --set runner.controlPlane=https://app.bentralabs.com \
-  --set image.tag=0.1.0
+  --set image.tag=0.25.0
 ```
 
 For local Kind cluster development:
@@ -90,7 +103,7 @@ the claim hands out; the runner token only claims jobs.
 | Mode | Command | Use case |
 |------|---------|----------|
 | Claimer + executor | `--claimer` and `--executor` (`--once` for one job) in two containers of one pod | Helm chart, Deployment and KEDA ScaledJob |
-| Prefetched | Set `BENTRA_PREFETCHED_JOB` env var | Spawned by the Docker orchestrator, which keeps the token |
+| Prefetched | `BENTRA_PREFETCHED_JOB_FILE` (a job file, deleted once read) | Spawned by the Docker orchestrator, which keeps the token |
 | Continuous / ephemeral | `python worker.py --continuous` / `python worker.py` | Local development only: steps share the process that holds the token |
 
 In a claimer/executor pod (`runners/handoff.py`) the claimer (uid 1000) holds the token,

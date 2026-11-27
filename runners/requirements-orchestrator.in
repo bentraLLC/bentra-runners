@@ -1,0 +1,4 @@
+# The orchestrator image's direct dependencies. requirements-orchestrator.txt is generated:
+#   uv pip compile --universal --generate-hashes --python-version 3.12 requirements-orchestrator.in -o requirements-orchestrator.txt
+requests==2.33.0
+docker==7.1.0

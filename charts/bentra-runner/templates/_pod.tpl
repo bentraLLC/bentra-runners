@@ -52,7 +52,7 @@ securityContext:
     type: RuntimeDefault
 containers:
   - name: claimer
-    image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+    image: {{ include "bentra-runner.image" $root | quote }}
     imagePullPolicy: {{ $v.image.pullPolicy }}
     command: ["python3", "/app/worker.py", "--claimer"{{ if $once }}, "--once"{{ end }}]
     securityContext:
@@ -68,7 +68,7 @@ containers:
       - configMapRef:
           name: {{ include "bentra-runner.fullname" $root }}-config
       - secretRef:
-          name: {{ include "bentra-runner.fullname" $root }}-secrets
+          name: {{ include "bentra-runner.secretName" $root }}
     env:
       # The claimer never downloads a snapshot; point the cache at its own tmp.
       - name: BENTRA_SNAPSHOT_CACHE
@@ -103,7 +103,7 @@ containers:
       periodSeconds: 5
     {{- end }}
   - name: executor
-    image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+    image: {{ include "bentra-runner.image" $root | quote }}
     imagePullPolicy: {{ $v.image.pullPolicy }}
     command: ["python3", "/app/worker.py", "--executor"{{ if $once }}, "--once"{{ end }}]
     securityContext:
@@ -186,7 +186,7 @@ containers:
   # The only writer of the sealed cache. No token, no workflow or module code: it copies an
   # environment the executor's supervisor built before the job started.
   - name: cache
-    image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+    image: {{ include "bentra-runner.image" $root | quote }}
     imagePullPolicy: {{ $v.image.pullPolicy }}
     command: ["python3", "/app/worker.py", "--cache-keeper"]
     securityContext:

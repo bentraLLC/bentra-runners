@@ -33,7 +33,7 @@ class MaskingTests(unittest.TestCase):
         self.assertEqual(client.secret_values, ("sk-live-123",))
 
     def test_log_publisher_masks_lines(self):
-        with patch("log_publisher.requests.post") as post, \
+        with patch("log_publisher.RunnerSession.post") as post, \
                 patch("log_publisher.threading.Thread"):
             post.return_value = MagicMock(status_code=200)
             publisher = LogPublisher("https://bentra.test", "job-1", headers={})

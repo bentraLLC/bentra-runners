@@ -1,0 +1,4 @@
+# A GitHub token committed in the first commit (runners/tests/send_test_payload.py, deleted
+# since, still in history). REVOKE IT at GitHub: this entry only keeps CI readable, it makes
+# nothing safe. Remove the entry if the history is ever rewritten.
+4da72a3ad2a53de27dd35e7a0d92cccfbdaf56b4:runners/tests/send_test_payload.py:github-pat:35

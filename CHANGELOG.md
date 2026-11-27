@@ -7,6 +7,76 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-11-25
+
+A production-readiness pass: the Docker orchestrator now confines each job's container, a
+claimed job is never lost without Bentra hearing about it, and the image and release pipeline
+are pinned and checked. See SECURITY.md for what the runner enforces and what the host must.
+
+### Security
+- **Docker orchestrator: job containers are confined.** No capabilities, `no-new-privileges`,
+  read-only root filesystem, memory / CPU / process limits (`BENTRA_WORKER_MEMORY`,
+  `BENTRA_WORKER_CPUS`, `BENTRA_WORKER_PIDS`, `BENTRA_WORKER_TMP_SIZE`,
+  `BENTRA_WORKER_READ_ONLY`), an init process, and writable space only in the container's own
+  volumes. Before, they ran with Docker's defaults and no limits.
+- **Docker orchestrator: the job is handed over as a file**, read once and deleted, not in the
+  `BENTRA_PREFETCHED_JOB` environment variable, where `docker inspect` showed password
+  answers and the attempt token. (The variable is still read, for older orchestrators. It also
+  failed outright for a job larger than the kernel's 128 KB limit on one variable.)
+- **Plain `http://` to Bentra is refused** unless `BENTRA_TLS_VERIFY=false`. A warning is
+  logged whenever verification is off.
+- **Run variables named `BASH_ENV`, `ENV`, `LD_PRELOAD`, `LD_AUDIT`, `PS4`, `PROMPT_COMMAND`,
+  `SHELLOPTS`, `BASHOPTS` or `BASH_FUNC_*` are not exported to steps** (bash or the loader runs
+  code because of them). They stay in `bento_variables.json`, and "Set up job" says so.
+- Check messages and details are masked in the completion report; the attempt token is masked
+  in the runner's log; job credentials are dropped when a redirect leaves Bentra's host.
+- Archives (snapshots, module packages) are refused past 4 GiB or 200,000 entries unpacked
+  (`BENTRA_MAX_EXTRACT_BYTES`, `BENTRA_MAX_EXTRACT_ENTRIES`); a module entrypoint must be inside
+  its package; dataset names must be plain names.
+- Image: runner code is owned by root and read-only to every runner user; base images pinned
+  by digest; kubectl checked against its published sha256; Python dependencies installed with
+  `--require-hashes`.
+- Chart: `image.digest`, `runner.existingSecret`, optional `networkPolicy`.
+- Pipeline: per-job token permissions, actions pinned by commit, the arm64 image is scanned
+  too, the Helm chart is signed, a weekly scan of the released image, and CI runs ruff, bandit,
+  pip-audit, gitleaks, shellcheck and kubeconform.
+
+### Fixed
+- **Docker orchestrator hung on shutdown** when a job was running: the thread that notices
+  finished containers stopped with the signal, and running jobs lost their heartbeat.
+- **A claimed job could vanish**: with a full queue, a missing image or a Docker error the
+  orchestrator only logged it and the run stayed "running" until Bentra's reaper. It is now
+  reported as failed at once. The same for a job container or job process that is killed (out
+  of memory): the orchestrator, or the executor's supervisor, reports it.
+- **KEDA scaler sent no credentials**: the `metrics-api` trigger lacked `authMode: "bearer"`,
+  so the queue-depth call was anonymous and a `ScaledJob` never scaled up.
+- A step that printed without end, or one endless line, grew the runner's memory without
+  bound. Output is now read in pieces of at most 16 KB, 10 KB is kept, and log lines Bentra
+  can't take fast enough are dropped and counted.
+- A bash step could run past the job's time limit; it now gets at most what is left of it.
+- `run:` that isn't text, or `continue_on_error` that isn't `true`/`false` (the text "false"
+  counted as true), is refused when the run is planned rather than crashing or misbehaving.
+- Polling retries back off (5 s to 60 s, jittered) rather than every 5 s; a malformed job
+  response no longer crashes a one-job runner; a worker container stopped with SIGTERM
+  finishes its job.
+- Plain `terraform` / `tofu` (no version asked for) works when the tools' config lives in the
+  job's home: the image's default version is carried over.
+- `BENTRA_TLS_VERIFY=false` now applies to the log stream as well.
+
+### Changed
+- Log lines go to Bentra over one kept-alive connection, 100 per request by default (was a new
+  connection per 10): `config.logBatchSize`.
+- Image: about 0.4 GB smaller (a `chown -R` layer stored the Terraform and OpenTofu trees
+  twice). OpenTofu's default is pinned (1.13.10) rather than "latest at build time".
+- A log line now starts with `[job <id>]` while a job runs. `/health` reports the runner's
+  real version.
+- The chart's default `image.tag` is stamped from the release tag by the pipeline.
+
+### Removed
+- `metrics.py` and `prometheus_client`: nothing imported them. `pushgateway.url` is ignored.
+- The workflow `retry:` policy class, which nothing used: steps were never retried.
+- `runners/kubernetes_deployment/secret.yaml` (a placeholder that looked like a token).
+
 ## [0.24.1] - 2026-11-15
 
 0.23.0 and 0.24.0 were never published: their image failed the publish scan. This is the

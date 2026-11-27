@@ -31,7 +31,7 @@ Bentra API → Kubernetes KEDA ScaledJob → ephemeral worker pods (one per job)
 | Continuous | `python worker.py --continuous` | Long-running pod or VM service |
 | Prefetched | `BENTRA_PREFETCHED_JOB='{...}' python worker.py` | Spawned by Docker orchestrator |
 
-## Docker — Local Dev
+## Docker
 
 ```bash
 # Build worker image
@@ -50,6 +50,7 @@ docker run -d \
   --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -e BENTRA_API_URL=http://host.docker.internal:8000 \
+  -e BENTRA_TLS_VERIFY=false \
   -e BENTRA_RUNNER_TOKEN=rnr_... \
   -e BENTRA_MAX_REPLICAS=5 \
   -e BENTRA_RUNNER_IMAGE=bentra-runner:latest \
@@ -85,7 +86,7 @@ Worker env vars:
 | `BENTRA_RUNNER_TOKEN` | required | Bearer token |
 | `BENTRA_RUNNER_NAME` | hostname | Runner display name |
 | `BENTRA_RUNNER_LABELS` | `""` | Comma-separated labels |
-| `BENTRA_TLS_VERIFY` | `true` | Set `false` for local dev |
+| `BENTRA_TLS_VERIFY` | `true` | Set `false` for local dev only: plain `http://` is refused while it is `true` |
 | `EXECUTION_TIMEOUT` | `1800` | Max seconds per workflow |
 | `STEP_TIMEOUT` | `300` | Max seconds per step |
 | `LOG_STREAMING_ENABLED` | `true` | Stream logs to Bentra in real-time |

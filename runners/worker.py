@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 import json
 import os
+import random
 import shlex
 import socket
 import subprocess
@@ -28,12 +29,13 @@ from step_plan import (
     build_step_plan, first_workflow_index,
 )
 from form_values import env_value
-from input_env import input_env_name
+from input_env import input_env_name, variable_env_name
 from step_env import uninstalled_dependency_notices, user_install_env
 import github_dispatch
 from github_client import GitHubClient, TokenProvider
 from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
-from control_plane_health import ConnectivityTracker
+from control_plane_health import ConnectivityTracker, api_url_problem
+from http_retry import RunnerSession
 import approval_step
 import capabilities
 import image_tools
@@ -56,12 +58,29 @@ EXIT_INFRASTRUCTURE = 2
 EXIT_NO_MESSAGE = 3
 
 # Configure logging
+_log_level = getattr(logging, os.environ.get('LOG_LEVEL', 'INFO').upper(), None)
 logging.basicConfig(
-    level=os.environ.get('LOG_LEVEL', 'INFO'),
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=_log_level if isinstance(_log_level, int) else logging.INFO,  # a typo isn't fatal
+    format='%(asctime)s - %(name)s - %(levelname)s - %(job)s%(message)s'
 )
 # The job's secret values never reach the console (pod logs) either.
 masking.install_console_masking()
+
+
+class JobContextFilter(logging.Filter):
+    """Puts the job being processed on every console line, so one job's lines can be
+    picked out of a runner's log."""
+
+    job_id = ""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.job = f"[job {self.job_id}] " if self.job_id else ""
+        return True
+
+
+_job_context = JobContextFilter()
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_job_context)
 logger = logging.getLogger(__name__)
 
 # Configuration from environment variables
@@ -87,8 +106,19 @@ WORKSPACE_ROOT = os.environ.get("BENTRA_WORKSPACE_DIR") or None
 # pipe) fails the step, so a workflow can't silently continue past an error.
 STEP_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
 
+# A step's output is streamed to Bentra line by line; the runner itself keeps only the
+# start of it (the completion's stdout/stderr) and never an unbounded line in memory.
+MAX_LINE_CHARS = 16384
+KEPT_OUTPUT_CHARS = 10000
+
+# Poll retries back off (with jitter) up to this, so a Bentra restart isn't met by every
+# runner at once.
+POLL_RETRY_BASE_SECONDS = 5
+POLL_RETRY_MAX_SECONDS = 60
+
 # Runner credentials that must never be visible to user-authored steps.
-_STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN", "BENTRA_PREFETCHED_JOB"}
+_STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN", "BENTRA_PREFETCHED_JOB",
+                      "BENTRA_PREFETCHED_JOB_FILE"}
 _STEP_ENV_DENY_PREFIXES = ("OPENBAO_", "BAO_", "VAULT_")
 
 
@@ -275,254 +305,70 @@ class ToolVersionManager:
         self.current_terraform_version = None
         self.current_opentofu_version = None
 
-    def set_terraform_version(self, version):
-        """
-        Set Terraform version using tfenv
+    def set_terraform_version(self, version) -> bool:
+        """Select a Terraform version with tfenv (installing it if needed)."""
+        if self._select("Terraform", self.tfenv_path, version):
+            self.current_terraform_version = version or self.current_terraform_version
+            return True
+        return False
 
-        Args:
-            version: Terraform version string (e.g., "1.5.6", "latest")
+    def set_opentofu_version(self, version) -> bool:
+        """Select an OpenTofu version with tofuenv (installing it if needed)."""
+        if self._select("OpenTofu", self.tofuenv_path, version):
+            self.current_opentofu_version = version or self.current_opentofu_version
+            return True
+        return False
 
-        Returns:
-            bool: True if successful, False otherwise
-        """
+    def _select(self, tool: str, manager: str, version) -> bool:
         if not version:
-            logger.info("No Terraform version specified, using default")
+            logger.info(f"No {tool} version specified, using default")
             return True
-
+        version = str(version)
         try:
-            logger.info(f"Setting Terraform version to {version}")
-
-            # Check if version is installed
-            result = subprocess.run(
-                [self.tfenv_path, "list"],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-
-            if not _version_listed(result.stdout, version):
-                logger.info(f"Installing Terraform {version}")
-                install_result = subprocess.run(
-                    [self.tfenv_path, "install", version],
-                    capture_output=True,
-                    text=True,
-                    timeout=120  # 2 minutes for installation
-                )
-
-                if install_result.returncode != 0:
-                    logger.error(f"Failed to install Terraform {version}: {install_result.stderr}")
+            logger.info(f"Setting {tool} version to {version}")
+            listing = subprocess.run(
+                [manager, "list"], capture_output=True, text=True, timeout=10)
+            if not _version_listed(listing.stdout, version):
+                logger.info(f"Installing {tool} {version}")
+                installed = subprocess.run(
+                    [manager, "install", version], capture_output=True, text=True,
+                    timeout=120)
+                if installed.returncode != 0:
+                    logger.error(f"Failed to install {tool} {version}: {installed.stderr}")
                     return False
-
-            # Switch to version
-            use_result = subprocess.run(
-                [self.tfenv_path, "use", version],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-
-            if use_result.returncode != 0:
-                logger.error(f"Failed to switch to Terraform {version}: {use_result.stderr}")
+            used = subprocess.run(
+                [manager, "use", version], capture_output=True, text=True, timeout=10)
+            if used.returncode != 0:
+                logger.error(f"Failed to switch to {tool} {version}: {used.stderr}")
                 return False
-
-            self.current_terraform_version = version
-            logger.info(f"Successfully set Terraform version to {version}")
+            logger.info(f"Successfully set {tool} version to {version}")
             return True
-
         except subprocess.TimeoutExpired:
-            logger.error(f"Timeout setting Terraform version to {version}")
+            logger.error(f"Timeout setting {tool} version to {version}")
             return False
-        except Exception as e:
-            logger.exception(f"Error setting Terraform version: {e}")
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.error(f"Error setting {tool} version: {e}")
             return False
 
-    def set_opentofu_version(self, version):
-        """
-        Set OpenTofu version using tofuenv
+    def get_current_versions(self) -> dict:
+        """The active tool versions, asked of the tools every time: a step can change the
+        selection itself (`tfenv use`, a `.terraform-version` file)."""
+        return {
+            name: version
+            for name, command in (("terraform", "terraform"), ("opentofu", "tofu"))
+            if (version := self._tool_version(command)) is not None
+        }
 
-        Args:
-            version: OpenTofu version string (e.g., "1.7.0", "latest")
-
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        if not version:
-            logger.info("No OpenTofu version specified, using default")
-            return True
-
+    @staticmethod
+    def _tool_version(command: str):
         try:
-            logger.info(f"Setting OpenTofu version to {version}")
-
-            # Check if version is installed
             result = subprocess.run(
-                [self.tofuenv_path, "list"],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-
-            if not _version_listed(result.stdout, version):
-                logger.info(f"Installing OpenTofu {version}")
-                install_result = subprocess.run(
-                    [self.tofuenv_path, "install", version],
-                    capture_output=True,
-                    text=True,
-                    timeout=120
-                )
-
-                if install_result.returncode != 0:
-                    logger.error(f"Failed to install OpenTofu {version}: {install_result.stderr}")
-                    return False
-
-            # Switch to version
-            use_result = subprocess.run(
-                [self.tofuenv_path, "use", version],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-
-            if use_result.returncode != 0:
-                logger.error(f"Failed to switch to OpenTofu {version}: {use_result.stderr}")
-                return False
-
-            self.current_opentofu_version = version
-            logger.info(f"Successfully set OpenTofu version to {version}")
-            return True
-
-        except subprocess.TimeoutExpired:
-            logger.error(f"Timeout setting OpenTofu version to {version}")
-            return False
-        except Exception as e:
-            logger.exception(f"Error setting OpenTofu version: {e}")
-            return False
-
-    def get_current_versions(self):
-        """Get currently active tool versions"""
-        versions = {}
-
-        try:
-            # Get Terraform version
-            tf_result = subprocess.run(
-                ["terraform", "version", "-json"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if tf_result.returncode == 0:
-                import json
-                tf_data = json.loads(tf_result.stdout)
-                versions["terraform"] = tf_data.get("terraform_version")
-        except:
-            pass
-
-        try:
-            # Get OpenTofu version
-            tofu_result = subprocess.run(
-                ["tofu", "version", "-json"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if tofu_result.returncode == 0:
-                import json
-                tofu_data = json.loads(tofu_result.stdout)
-                versions["opentofu"] = tofu_data.get("terraform_version")
-        except:
-            pass
-
-        return versions
-
-
-class RetryPolicy:
-    """Manages retry logic for workflow executions"""
-
-    DEFAULT_POLICY = {
-        "max_attempts": 1,
-        "backoff_type": "exponential",
-        "initial_delay_seconds": 5,
-        "max_delay_seconds": 60,
-        "retry_on_timeout": False,
-        "retryable_exit_codes": []
-    }
-
-    def __init__(self, workflow_config=None, step_config=None):
-        """
-        Initialize retry policy from workflow and step configuration
-
-        Args:
-            workflow_config: Workflow-level retry configuration
-            step_config: Step-level retry configuration (overrides workflow)
-        """
-        # Start with defaults
-        self.policy = self.DEFAULT_POLICY.copy()
-
-        # Apply workflow-level config
-        if workflow_config and "retry" in workflow_config:
-            self.policy.update(workflow_config["retry"])
-
-        # Apply step-level config (highest priority)
-        if step_config and "retry" in step_config:
-            self.policy.update(step_config["retry"])
-
-    def should_retry(self, attempt_number, exit_code, is_timeout):
-        """
-        Determine if an execution should be retried
-
-        Args:
-            attempt_number: Current attempt number (1-indexed)
-            exit_code: Exit code from failed execution
-            is_timeout: Whether the failure was due to timeout
-
-        Returns:
-            bool: True if should retry, False otherwise
-        """
-        # Check if we've exceeded max attempts
-        if attempt_number >= self.policy["max_attempts"]:
-            logger.info(f"Max retry attempts ({self.policy['max_attempts']}) reached")
-            return False
-
-        # Check timeout retry policy
-        if is_timeout:
-            should_retry = self.policy.get("retry_on_timeout", False)
-            logger.info(f"Timeout failure, retry_on_timeout={should_retry}")
-            return should_retry
-
-        # Check exit code whitelist (if specified)
-        retryable_codes = self.policy.get("retryable_exit_codes", [])
-        if retryable_codes:
-            should_retry = exit_code in retryable_codes
-            logger.info(f"Exit code {exit_code}, retryable_codes={retryable_codes}, retry={should_retry}")
-            return should_retry
-
-        # Default: retry on any non-zero exit code
-        return exit_code != 0
-
-    def calculate_delay(self, attempt_number):
-        """
-        Calculate delay before next retry attempt
-
-        Args:
-            attempt_number: Current attempt number (1-indexed)
-
-        Returns:
-            int: Delay in seconds
-        """
-        initial_delay = self.policy["initial_delay_seconds"]
-        max_delay = self.policy["max_delay_seconds"]
-        backoff_type = self.policy["backoff_type"]
-
-        if backoff_type == "fixed":
-            return initial_delay
-
-        elif backoff_type == "exponential":
-            # Exponential backoff: delay = initial * (2 ^ (attempt - 1))
-            delay = initial_delay * (2 ** (attempt_number - 1))
-            return min(delay, max_delay)
-
-        else:
-            logger.warning(f"Unknown backoff type '{backoff_type}', using fixed delay")
-            return initial_delay
+                [command, "version", "-json"], capture_output=True, text=True, timeout=5)
+            if result.returncode == 0:
+                return json.loads(result.stdout).get("terraform_version")
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            pass  # the tool isn't installed or didn't answer: no version to report
+        return None
 
 
 class WorkflowExecutor:
@@ -574,9 +420,12 @@ class WorkflowExecutor:
                 f"{', '.join(sorted(refused))}; read them from bento_inputs.json"
             )
 
-        # OpenBao secrets override form_data (higher priority)
+        # Run variables override form_data (higher priority). Names a shell or the dynamic
+        # loader would act on are never exported (input_env.variable_env_name); they stay
+        # readable in bento_variables.json.
         for key, value in self.openbao_secrets.items():
-            env[key] = str(value)  # already uppercased
+            if variable_env_name(key) is not None:
+                env[key] = str(value)  # already uppercased
 
         # Set after secrets so a secret can't redirect uploads or inputs.
         if self.datasets_dir:
@@ -616,18 +465,14 @@ class WorkflowExecutor:
         # bento_variables.json — every variable, "Treat as JSON" ones as real lists/objects.
         # Owner-only: it holds secret values (already in the step env).
         if self.variables:
-            variables_path = self.workspace_dir / VARIABLES_FILE
-            fd = os.open(variables_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, 'w') as f:
-                _json.dump(self.variables, f, indent=2)
+            _write_private(self.workspace_dir / VARIABLES_FILE,
+                           _json.dumps(self.variables, indent=2))
 
         # bento_step_outputs.json: what earlier steps returned, keyed by step id.
         # Owner-only: an output can be a secret.
         if self.step_outputs is not None:
-            outputs_path = self.workspace_dir / STEP_OUTPUTS_FILE
-            fd = os.open(outputs_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, 'w') as f:
-                _json.dump(self.step_outputs, f, indent=2)
+            _write_private(self.workspace_dir / STEP_OUTPUTS_FILE,
+                           _json.dumps(self.step_outputs, indent=2))
 
     def setup_workflow_tools(self):
         """Setup tool versions specified in workflow YAML"""
@@ -669,11 +514,37 @@ class WorkflowExecutor:
 
     @staticmethod
     def _stream_pipe(pipe, log_fn, lines_out, publish_fn=None):
-        """Read lines from a pipe, log each in real time, and accumulate."""
-        for line in pipe:
+        """Read lines from a pipe and log each in real time. Only the first
+        KEPT_OUTPUT_CHARS are accumulated, and a line longer than MAX_LINE_CHARS arrives
+        in pieces: a step that prints without end can't exhaust the runner's memory."""
+        kept = 0
+        held = ""        # the end of an over-long line, kept back so no secret is cut in two
+        in_long_line = False
+        while True:
+            piece = pipe.readline(MAX_LINE_CHARS)
+            text = held + piece
+            held = ""
+            if not text:
+                break
+            if piece and not text.endswith('\n'):
+                # More of this line follows (or the output ended without a line end, which
+                # the next, empty, read settles).
+                text, held = masking.split_for_masking(text, masking.active())
+                if len(held) > 4 * MAX_LINE_CHARS:  # a "secret" longer than any piece
+                    text, held = text + held, ""
+                in_long_line = True
+                if not text:
+                    continue
+            elif in_long_line:
+                in_long_line = False
+                if text == '\n':
+                    continue  # only the line end of a line already sent in pieces
+            line = text
             stripped = line.rstrip('\n')
             log_fn(stripped)
-            lines_out.append(line)
+            if kept < KEPT_OUTPUT_CHARS:
+                lines_out.append(line)
+                kept += len(line)
             if publish_fn is not None:
                 try:
                     publish_fn(stripped)
@@ -844,8 +715,6 @@ class WorkflowExecutor:
 
     def _run_step_process(self, step_name, step_command, step_index, step_timeout, step_result,
                           output_path=None):
-        import threading
-
         env = self._prepare_environment()
         if output_path:
             env['BENTRA_OUTPUT_FILE'] = output_path
@@ -895,8 +764,8 @@ class WorkflowExecutor:
         stdout_thread.join(timeout=5)
         stderr_thread.join(timeout=5)
 
-        step_result["stdout"] = "".join(stdout_lines)[:10000]  # Limit to 10KB
-        step_result["stderr"] = "".join(stderr_lines)[:10000]
+        step_result["stdout"] = "".join(stdout_lines)[:KEPT_OUTPUT_CHARS]
+        step_result["stderr"] = "".join(stderr_lines)[:KEPT_OUTPUT_CHARS]
         duration = time.time() - step_start_time
 
         if timed_out:
@@ -946,6 +815,35 @@ def _password_values(job: dict) -> list:
     """Values of the request's password fields, masked like secrets."""
     form = job.get("form_data") or {}
     return [str(form[field]) for field in job.get("secret_fields") or () if form.get(field)]
+
+
+def _job_timeout(job: dict) -> float:
+    """The job's time limit: Bentra's, when it sent a usable one, else EXECUTION_TIMEOUT."""
+    metadata = job.get("metadata")
+    value = metadata.get("timeout_seconds") if isinstance(metadata, dict) else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return value
+    return EXECUTION_TIMEOUT
+
+
+def _step_shape_problem(steps) -> str:
+    """"" when every step's ``run`` is text and ``continue_on_error`` a boolean, else the
+    problem. Without this a number as ``run`` crashed the job, and the text "false" as
+    ``continue_on_error`` counted as true."""
+    for number, step in enumerate(steps, start=1):
+        where = f"step {number} ({step.get('name') or 'unnamed'})"
+        if "run" in step and step["run"] is not None and not isinstance(step["run"], str):
+            return f"{where}: run must be text"
+        if "continue_on_error" in step and not isinstance(step["continue_on_error"], bool):
+            return f"{where}: continue_on_error must be true or false"
+    return ""
+
+
+def _poll_retry_delay(failures: int) -> float:
+    """Seconds to wait after the nth failed poll in a row: 5, 10, 20, 40, 60 ... with up
+    to 20% taken off at random, so runners don't retry in step."""
+    ceiling = min(POLL_RETRY_MAX_SECONDS, POLL_RETRY_BASE_SECONDS * 2 ** (failures - 1))
+    return ceiling * random.uniform(0.8, 1.0)
 
 
 def _dict_steps(steps):
@@ -1073,7 +971,7 @@ class WorkflowRunner:
         self.last_job_success = None
 
         # Setup HTTP session with bearer token auth and identity headers
-        self._session = requests.Session()
+        self._session = RunnerSession()
         self._session.verify = BENTRA_TLS_VERIFY
         if BENTRA_RUNNER_TOKEN:  # an executor has none: job calls use the attempt token
             self._session.headers["Authorization"] = f"Bearer {BENTRA_RUNNER_TOKEN}"
@@ -1092,12 +990,6 @@ class WorkflowRunner:
         self._module_manager = None  # built on the first job with module steps
         self._modules = None  # the current job's module steps
         self._modules_dir = None  # where the current job's packages are extracted
-
-    @staticmethod
-    def _sanitize_secret(value, secret):
-        if not secret:
-            return value
-        return str(value).replace(secret, "***")
 
     def load_workflow(self, workspace_dir, workflow_file_path):
         """Load and parse workflow YAML file"""
@@ -1189,9 +1081,12 @@ class WorkflowRunner:
         # Bentra serves a job's secrets, code and log stream only to the runner that claimed
         # it: every call about it, heartbeat included, carries the claim's attempt token.
         self._session.headers[ATTEMPT_TOKEN_HEADER] = str(job.get("attempt_token") or "")
+        _job_context.job_id = str(job.get("job_id") or "")
         try:
             job_id = job["job_id"]
             logger.info(f"Processing job: {job_id}")
+            # The attempt token is this job's credential: never in a log line either.
+            masking.add_active([str(job.get("attempt_token") or "")])
 
             if BENTRA_RUNNER_TOKEN:  # in an executor the claimer heartbeats (handoff.py)
                 heartbeat = ActiveHeartbeat(self._session, BENTRA_API_URL, RUNNER_INSTANCE_ID,
@@ -1212,6 +1107,7 @@ class WorkflowRunner:
                     job_id=job_id,
                     headers=dict(self._session.headers),  # snapshot, not a live reference
                     attempt=1,
+                    verify=BENTRA_TLS_VERIFY,
                 )
 
             masking.add_active(_password_values(job))
@@ -1245,7 +1141,7 @@ class WorkflowRunner:
                 run_dir,
                 _job_form_data(job),
                 workflow_config=workflow,
-                timeout=job.get("metadata", {}).get("timeout_seconds", EXECUTION_TIMEOUT),
+                timeout=_job_timeout(job),
                 execution_id=result["execution_id"],
                 workflow_id=result["workflow_id"],
                 log_publisher=log_publisher,
@@ -1324,6 +1220,7 @@ class WorkflowRunner:
             finally:
                 masking.clear_active()
                 self._session.headers.pop(ATTEMPT_TOKEN_HEADER, None)
+                _job_context.job_id = ""
 
     # -- process_job helpers ---------------------------------------------------
 
@@ -1373,6 +1270,11 @@ class WorkflowRunner:
             _fail(result, "Invalid workflow YAML format: 'steps' must be a list")
             return None
 
+        shape_error = _step_shape_problem(
+            [step for step in workflow["steps"] if isinstance(step, dict)])
+        if shape_error:
+            _fail(result, f"Invalid workflow YAML format: {shape_error}")
+            return None
         declarations, error = job_datasets.declared_datasets(workflow)
         inputs, inputs_error = job_datasets.declared_inputs(workflow)
         if error or inputs_error:
@@ -1549,6 +1451,15 @@ class WorkflowRunner:
             _fail(result, f"Secret fetch failed: {e}")
             return False
         masking.add_active(self.secrets_client.secret_values)
+        refused = sorted(name for name in executor.openbao_secrets
+                         if variable_env_name(name) is None)
+        if refused:
+            notice = (f"Variables not exported as env vars (a shell or the loader would act "
+                      f"on these names): {', '.join(refused)}; read them from "
+                      f"{VARIABLES_FILE}")
+            logger.warning(notice)
+            if log_publisher is not None:
+                log_publisher.publish_line(SETUP_STEP_NAME, "stderr", notice, step_index=0)
 
         if self._declared_inputs:
             ok, error = job_datasets.download_inputs(
@@ -1630,7 +1541,9 @@ class WorkflowRunner:
             else:
                 step_result = executor.execute_step(
                     step_name, step["run"], step_config=step, step_index=index,
-                    step_kind=KIND_WORKFLOW, **_decision_argument(decision),
+                    step_kind=KIND_WORKFLOW,
+                    step_timeout=min(STEP_TIMEOUT, max(1.0, remaining)),
+                    **_decision_argument(decision),
                 )
 
             handled_steps_count += 1
@@ -1830,43 +1743,47 @@ class WorkflowRunner:
 
     def claim_next(self, once: bool = False) -> dict | None:
         """Long-poll jobs/next/ until a job is claimed. None once a stop is requested, or
-        (with `once`) when nothing is queued."""
+        (with `once`) when nothing is queued. Failed polls are retried with a growing,
+        jittered wait; ConnectivityTracker decides when to give up."""
+        failures = 0
         while not _stopping.is_set():
+            problem = None
             try:
                 resp = self._session.get(
                     f"{BENTRA_API_URL}/api/v1/runner/jobs/next/",
                     timeout=35,
                 )
+            except requests.exceptions.RequestException as e:
+                _connectivity.record_failure(exc=e)
+                problem = f"Poll request failed: {type(e).__name__}: {e}"
+            else:
                 if resp.status_code == 204:
                     _connectivity.record_success()
+                    failures = 0
                     if once:
                         return None
                     continue  # poll renewed presence; re-poll immediately
                 if resp.ok:
                     _connectivity.record_success()
                     try:
-                        return resp.json()
+                        job = resp.json()
                     except ValueError as e:
-                        logger.error(f"Malformed job JSON from API: {e}, retrying in 5s")
-                        _stopping.wait(5)
-                        continue
+                        problem = f"Malformed job JSON from API: {e}"
+                    else:
+                        if isinstance(job, dict):
+                            return job
+                        problem = "Malformed job from API: not an object"
                 else:
                     _connectivity.record_failure(resp=resp)
-                    logger.error(
-                        f"Unexpected status {resp.status_code}, retrying in 5s: "
-                        f"{(resp.text or '')[:200]}"
-                    )
-                    if _connectivity.should_exit():
-                        logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
-                        sys.exit(EXIT_INFRASTRUCTURE)
-                    _stopping.wait(5)
-            except requests.exceptions.RequestException as e:
-                _connectivity.record_failure(exc=e)
-                logger.error(f"Poll request failed: {e}, retrying in 5s")
-                if _connectivity.should_exit():
-                    logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
-                    sys.exit(EXIT_INFRASTRUCTURE)
-                _stopping.wait(5)
+                    problem = (f"Unexpected status {resp.status_code}: "
+                               f"{(resp.text or '')[:200]}")
+            failures += 1
+            delay = _poll_retry_delay(failures)
+            logger.error(f"{problem}, retrying in {delay:.0f}s")
+            if _connectivity.should_exit():
+                logger.error(f"FATAL: {_connectivity.exit_reason()} — exiting")
+                sys.exit(EXIT_INFRASTRUCTURE)
+            _stopping.wait(delay)
         return None
 
     def heartbeat(self, job: dict) -> None:
@@ -1908,7 +1825,14 @@ class WorkflowRunner:
             logger.error(f"Job poll returned {resp.status_code}: {(resp.text or '')[:200]}")
             return EXIT_INFRASTRUCTURE
 
-        job = resp.json()
+        try:
+            job = resp.json()
+        except ValueError as e:
+            logger.error(f"Malformed job JSON from API: {e}")
+            return EXIT_INFRASTRUCTURE
+        if not isinstance(job, dict):
+            logger.error("Malformed job from API: not an object")
+            return EXIT_INFRASTRUCTURE
         _report_health("active", mode="ephemeral", job_id=job.get("job_id"))
         self.process_job(job)
         return EXIT_SUCCESS if self.last_job_success else EXIT_JOB_FAILURE
@@ -1917,7 +1841,6 @@ class WorkflowRunner:
 def start_health_server(port=8080):
     """Start health check HTTP server"""
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    import threading
 
     class HealthCheckHandler(BaseHTTPRequestHandler):
         """HTTP handler for health checks"""
@@ -1932,7 +1855,7 @@ def start_health_server(port=8080):
                 health_status = {
                     "status": "healthy",
                     "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "version": "2.0.0"
+                    "version": __version__
                 }
 
                 self.wfile.write(json.dumps(health_status).encode())
@@ -1961,7 +1884,8 @@ def start_health_server(port=8080):
             pass
 
     try:
-        server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
+        # The kubelet probes the pod's address: /health and /ready say nothing but up or not.
+        server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)  # nosec B104
         logger.info(f"Health check server started on port {port}")
         server.serve_forever()
     except Exception as e:
@@ -1998,8 +1922,6 @@ def parse_args():
 
 def run_claimer(once: bool) -> int:
     """The pool-token side of a claimer/executor pod (handoff.py)."""
-    import threading
-
     import handoff
 
     if not BENTRA_API_URL or not BENTRA_RUNNER_TOKEN:
@@ -2040,7 +1962,37 @@ def run_executor(once: bool) -> int:
             logger.error(f"The sealed cache is configured but can't be used: {exc}")
             return EXIT_INFRASTRUCTURE
     preparer = EnvPreparer(handoff.STATE_DIR, handoff.kill_everything_else, sealer)
-    return handoff.Supervisor(handoff.run_job_in_child, prepare=preparer.prepare).serve(once=once)
+    return handoff.Supervisor(run_job_reporting_a_crash, prepare=preparer.prepare).serve(once=once)
+
+
+def run_job_reporting_a_crash(job: dict, run=None) -> int:
+    """Run one job in a child process (handoff.run_job_in_child). A child that was killed
+    (out of memory, most often) reported nothing, so the supervisor tells Bentra itself
+    with the job's attempt token; otherwise the run would stay "running" until Bentra's
+    reaper gave up on it."""
+    import handoff
+
+    code = (run or handoff.run_job_in_child)(job)
+    if code >= 0 or not job.get("job_id"):
+        return code
+    try:
+        name = signal.Signals(-code).name
+    except ValueError:
+        name = f"signal {-code}"
+    logger.error(f"The job's process was killed ({name}); reporting job {job['job_id']} failed")
+    now = datetime.now(timezone.utc).isoformat()
+    runner = WorkflowRunner()
+    runner._session.headers[ATTEMPT_TOKEN_HEADER] = str(job.get("attempt_token") or "")
+    try:
+        runner.post_completion(job["job_id"], {
+            "run_id": job.get("run_id"), "status": "failed", "steps": [],
+            "error": f"The job's process was killed ({name}), most often because it ran "
+                     "out of memory",
+            "started_at": now, "completed_at": now,
+        })
+    except Exception as e:  # reporting is best effort: the reaper is the backstop
+        logger.error(f"Could not report the killed job: {e}")
+    return code
 
 
 def run_cache_keeper() -> int:
@@ -2081,6 +2033,24 @@ def run_job_from_stdin() -> int:
     runner = WorkflowRunner()
     runner.process_job(job)
     return EXIT_SUCCESS if runner.last_job_success else EXIT_JOB_FAILURE
+
+
+def _prefetched_job_text() -> str:
+    """The job a Docker orchestrator claimed for this container, or "". It arrives as a
+    file (BENTRA_PREFETCHED_JOB_FILE) that is deleted once read, so neither the container's
+    configuration nor a later step holds the job's attempt token and password answers.
+    BENTRA_PREFETCHED_JOB (the job itself in the environment) is still read, for
+    orchestrators older than 0.25."""
+    path = os.environ.get("BENTRA_PREFETCHED_JOB_FILE", "")
+    if not path:
+        return os.environ.get("BENTRA_PREFETCHED_JOB", "")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    try:
+        os.unlink(path)
+    except OSError as e:
+        logger.warning(f"The job file could not be deleted: {e}")
+    return text
 
 
 def _print_banner(version: str, mode: str) -> None:
@@ -2125,15 +2095,32 @@ def _print_banner(version: str, mode: str) -> None:
 
 def main():
     """Main entry point"""
-    import threading
 
     # Orchestrator fast-path: skip polling, process pre-claimed job directly.
     # Set by the Docker orchestrator when it has already claimed a job from the API.
-    _prefetched_raw = os.environ.get("BENTRA_PREFETCHED_JOB", "")
+    args = parse_args()
+    if BENTRA_API_URL and not args.cache_keeper:
+        problem = api_url_problem(BENTRA_API_URL, BENTRA_TLS_VERIFY)
+        if problem:
+            logger.error(problem)
+            sys.exit(EXIT_INFRASTRUCTURE)
+        if not BENTRA_TLS_VERIFY and not (args.run_job or args.prepare_env):
+            logger.warning(
+                "TLS verification is OFF (BENTRA_TLS_VERIFY=false): the runner token and "
+                "every job's secrets can be read on the network. Development only.")
+
+    try:
+        _prefetched_raw = _prefetched_job_text()
+    except OSError as e:
+        logger.error(f"The job file could not be read: {e}")
+        sys.exit(EXIT_INFRASTRUCTURE)
     if _prefetched_raw:
         if not BENTRA_API_URL:
             logger.error("BENTRA_API_URL is not configured")
             sys.exit(EXIT_INFRASTRUCTURE)
+        # A stop request lets the job finish (the orchestrator waits for its workers).
+        signal.signal(signal.SIGTERM, _request_stop)
+        signal.signal(signal.SIGINT, _request_stop)
         # No BENTRA_RUNNER_TOKEN here: the orchestrator keeps it, job calls use the job's
         # attempt token.
         try:
@@ -2142,15 +2129,19 @@ def main():
             logger.error(f"BENTRA_PREFETCHED_JOB is not valid JSON: {e}")
             sys.exit(EXIT_INFRASTRUCTURE)
         _print_banner(__version__, "prefetched")
-        logger.info(f"Processing prefetched job: {_job.get('job_id', 'unknown')}")
-        _report_health("active", mode="prefetched", job_id=_job.get("job_id"))
-        runner = WorkflowRunner()
-        runner.process_job(_job)
+        try:
+            logger.info(f"Processing prefetched job: {_job.get('job_id', 'unknown')}")
+            runner = WorkflowRunner()
+            runner.process_job(_job)
+        except Exception:
+            # Exit code 1 tells the orchestrator "the worker reported the job itself", and
+            # an uncaught error would exit 1 without having reported anything.
+            logger.exception("The worker failed before it could report the job")
+            sys.exit(EXIT_INFRASTRUCTURE)
         _exit = EXIT_SUCCESS if runner.last_job_success else EXIT_JOB_FAILURE
         logger.info(f"Exiting with code: {_exit}")
         sys.exit(_exit)
 
-    args = parse_args()
     if args.cache_keeper:  # talks to nothing but its own volumes
         _print_banner(__version__, "cache keeper")
         sys.exit(run_cache_keeper())
@@ -2174,8 +2165,10 @@ def main():
         sys.exit(EXIT_INFRASTRUCTURE)
 
     _print_banner(__version__, "continuous" if args.continuous else "ephemeral")
-    signal.signal(signal.SIGTERM, _request_stop)
-    signal.signal(signal.SIGINT, _request_stop)
+    logger.warning(
+        "This mode runs steps in the process that holds the runner token, so a step can "
+        "read it. Local development only: use the Helm chart or the Docker orchestrator "
+        "for real workloads.")
 
     runner = WorkflowRunner()
 

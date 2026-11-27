@@ -23,7 +23,21 @@ def link_image_tools(env=None) -> int:
     """Link every image-provided tool version. Returns how many links were made; a
     directory that can't be written is skipped (the tool then downloads)."""
     env = os.environ if env is None else env
-    return sum(link_entries(source, target) for source, target in _pairs(env))
+    made = sum(link_entries(source, target) for source, target in _pairs(env))
+    for source, target in _pairs(env):
+        copy_default_version(source.parent / "version", target.parent / "version")
+    return made
+
+
+def copy_default_version(source: Path, target: Path) -> None:
+    """The image's default version (what plain `terraform` / `tofu` runs) carried into the
+    job's own config directory, unless one is already selected there."""
+    try:
+        if source.is_file() and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source.read_text())
+    except OSError as exc:
+        logger.warning(f"Default version in {source} not carried into {target}: {exc}")
 
 
 def _pairs(env) -> list[tuple[Path, Path]]:

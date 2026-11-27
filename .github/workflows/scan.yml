@@ -1,0 +1,39 @@
+name: Scan released image
+
+# A released image is never rebuilt, so new vulnerabilities in its packages appear only
+# here. A failure means: cut a release (the build refreshes OS packages daily).
+on:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  scan:
+    name: Scan ghcr.io/bentrallc/runner:stable
+    runs-on: [self-hosted, kubernetes, kind]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pinned by commit: the action's tags were hijacked in March 2026.
+      - name: Scan (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          version: v0.75.0
+          image-ref: ghcr.io/bentrallc/runner:stable
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          skip-dirs: /opt/tfenv,/opt/tofuenv
+          skip-files: /usr/local/bin/kubectl
+          exit-code: "1"

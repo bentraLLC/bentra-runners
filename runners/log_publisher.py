@@ -15,26 +15,37 @@ from datetime import datetime, timezone
 
 import requests
 
-from http_retry import SETUP_ATTEMPTS, send_with_retry
+from http_retry import SETUP_ATTEMPTS, RunnerSession, send_with_retry
 from masking import active, mask, mask_value
 
 logger = logging.getLogger(__name__)
 
-LOG_BATCH_SIZE = int(os.environ.get("LOG_BATCH_SIZE", 10))
+# Bentra accepts up to 1000 lines in a batch.
+LOG_BATCH_SIZE = max(1, min(int(os.environ.get("LOG_BATCH_SIZE", 100)), 1000))
+# Lines and events waiting to be sent. When Bentra can't keep up with a step that prints
+# without end, further lines are dropped at once (and counted): never kept in memory, and
+# never holding the step back, which would turn a slow Bentra into a step timeout.
+MAX_QUEUED_ITEMS = 20000
 LOG_BATCH_FLUSH_INTERVAL = float(os.environ.get("LOG_BATCH_FLUSH_INTERVAL", 0.2))
 REQUEST_TIMEOUT = 15
+EVENT_ENQUEUE_SECONDS = 5
 EVENT_RETRIES = 2
 
 
 class LogPublisher:
-    def __init__(self, api_url: str, job_id: str, headers: dict, attempt: int = 1):
+    def __init__(self, api_url: str, job_id: str, headers: dict, attempt: int = 1,
+                 verify: bool = True):
         self._url = f"{api_url}/api/v1/runner/runs/{job_id}/logs/"
         self._headers = headers
+        # One connection for the whole stream, not a TLS handshake per batch.
+        self._session = RunnerSession()
+        self._session.verify = verify
+        self._dropped = 0
         self._attempt = attempt
         self._failed = False
         self._closed = False
         self._seq = 0
-        self._queue: queue_mod.Queue = queue_mod.Queue()
+        self._queue: queue_mod.Queue = queue_mod.Queue(maxsize=MAX_QUEUED_ITEMS)
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
 
@@ -69,7 +80,11 @@ class LogPublisher:
         }
         if step_index is not None:
             line["step_index"] = step_index
-        self._queue.put({"kind": "line", "line": line})
+        try:
+            self._queue.put_nowait({"kind": "line", "line": line})
+        except queue_mod.Full:
+            with self._lock:
+                self._dropped += 1
 
     def publish_event(self, payload: dict) -> None:
         """Enqueue a step lifecycle event; preserves ordering relative to lines."""
@@ -78,7 +93,12 @@ class LogPublisher:
         if payload.get("type") == "step_check":
             # Check messages and details can carry user-influenced values.
             payload = {**payload, "check": mask_value(payload.get("check"), active())}
-        self._queue.put({"kind": "event", "payload": payload})
+        try:
+            # Events carry the run's step states and are few: wait briefly for room.
+            self._queue.put({"kind": "event", "payload": payload}, timeout=EVENT_ENQUEUE_SECONDS)
+        except queue_mod.Full:
+            logger.warning("LogPublisher: %s event dropped, the log queue is full",
+                           payload.get("type"))
 
     def publish_plan(
         self, steps: list[dict], outputs: dict | None = None, inputs: dict | None = None
@@ -97,7 +117,7 @@ class LogPublisher:
             **({"inputs": inputs} if inputs else {}),
         }
         try:
-            resp = send_with_retry(lambda: requests.post(
+            resp = send_with_retry(lambda: self._session.post(
                 self._url, json=payload, headers=self._headers, timeout=REQUEST_TIMEOUT,
             ))
         except requests.RequestException as exc:
@@ -141,7 +161,7 @@ class LogPublisher:
 
     def _post(self, payload: dict, retries: int = 1) -> bool:
         try:
-            resp = send_with_retry(lambda: requests.post(
+            resp = send_with_retry(lambda: self._session.post(
                 self._url, json=payload, headers=self._headers, timeout=REQUEST_TIMEOUT
             ), attempts=retries)
             resp.raise_for_status()
@@ -158,7 +178,15 @@ class LogPublisher:
         self._stop_event.set()
         self._flush_thread.join(timeout=5)
         self._flush_batch()
+        if self._dropped:
+            self._post({"type": "log_batch", "lines": [{
+                "seq": self._seq, "step_name": "Runner", "stream": "stderr",
+                "content": f"[{self._dropped} log line(s) were dropped: Bentra could not "
+                           "take them as fast as the step printed them]",
+                "timestamp": _utc_now(),
+            }]})
         self._post({"type": "stream_end", "status": status})
+        self._session.close()
 
 
 def _utc_now() -> str:

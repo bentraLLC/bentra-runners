@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -57,3 +58,32 @@ class LinkEntriesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DefaultVersionTests(unittest.TestCase):
+    """Plain `terraform` / `tofu` (no version asked for) needs the image's default in the
+    job's own config directory, or tfenv reports that no version is selected."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.image = self.root / "image"
+        (self.image / "versions" / "1.5.5").mkdir(parents=True)
+        (self.image / "version").write_text("1.5.5\n")
+        self.config = self.root / "home" / ".tfenv"
+
+    def link(self):
+        with unittest.mock.patch.object(image_tools, "IMAGE_TFENV_DIR", str(self.image)), \
+                unittest.mock.patch.object(image_tools, "IMAGE_TOFUENV_DIR", "/nonexistent"):
+            image_tools.link_image_tools({"TFENV_CONFIG_DIR": str(self.config)})
+
+    def test_the_image_default_is_selected_in_a_fresh_config_directory(self):
+        self.link()
+        self.assertEqual((self.config / "version").read_text(), "1.5.5\n")
+        self.assertTrue((self.config / "versions" / "1.5.5").is_dir())
+
+    def test_a_version_the_job_already_selected_is_kept(self):
+        self.config.mkdir(parents=True)
+        (self.config / "version").write_text("1.9.8\n")
+        self.link()
+        self.assertEqual((self.config / "version").read_text(), "1.9.8\n")
