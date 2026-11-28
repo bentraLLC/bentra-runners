@@ -2,7 +2,7 @@
 # hashes for every package, direct and transitive:
 #   uv pip compile --universal --generate-hashes --python-version 3.12 requirements.in -o requirements.txt
 # Floor set by a security advisory: requests>=2.33.0.
-PyYAML==6.0.3
+PyYAML==6.0.4
 requests==2.33.0
 jsonschema==4.26.0
 cryptography==50.0.0
