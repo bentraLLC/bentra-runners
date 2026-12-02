@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-02
+
+### Changed
+- **CI and publishing run on GitHub-hosted runners** (`ubuntu-24.04`). The repository is
+  public, and the organization's self-hosted runners don't serve public repositories, so the
+  0.25.0 and 0.25.1 builds never ran. 0.25.2 is the first release whose images, chart and
+  orchestrator are published; it contains everything in 0.25.0 and 0.25.1.
+
 ## [0.25.1] - 2026-12-02
 
 ### Fixed

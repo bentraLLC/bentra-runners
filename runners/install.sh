@@ -2,7 +2,7 @@
 # Bentra Runner — Linux VM installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/bentraLLC/bentra-runners/v0.25.1/runners/install.sh \
+#   curl -fsSL https://raw.githubusercontent.com/bentraLLC/bentra-runners/v0.25.2/runners/install.sh \
 #     | sudo bash -s -- --token rnr_... --url https://app.bentralabs.com
 #
 # Flags:
@@ -29,7 +29,7 @@ set -euo pipefail
 # Defaults
 # ──────────────────────────────────────────────────────────────
 # Kept equal to the repo's VERSION file (CI checks it): bump both when cutting a release.
-BENTRA_VERSION="0.25.1"
+BENTRA_VERSION="0.25.2"
 GITHUB_REPO="bentraLLC/bentra-runners"
 RUNNER_USER="bentra-runner"
 BASE_INSTALL_DIR="/opt/bentra-runner"

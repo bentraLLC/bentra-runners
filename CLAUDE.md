@@ -73,7 +73,7 @@ with `--require-hashes`, so a hand-edited `requirements.txt` fails the build.
 ## CI/CD (`.github/workflows/`)
 
 - **`scan.yml`** — weekly Trivy scan of the released `stable` image (a released image is never rebuilt).
-- **`ci.yml`** — runs on every PR and push to `main`/tags: Helm lint + hadolint + kubeconform + shellcheck, security checks (ruff, bandit, pip-audit, gitleaks), pytest (`runners/tests/`), and a build-validate step (builds the worker image, no push). Runs on self-hosted `[kubernetes, kind]` runners — i.e. this repo's own runner infrastructure builds and tests itself.
+- **`ci.yml`** — runs on every PR and push to `main`/tags: Helm lint + hadolint + kubeconform + shellcheck, security checks (ruff, bandit, pip-audit, gitleaks), pytest (`runners/tests/`), and a build-validate step (builds the worker image, no push). Runs on GitHub-hosted `ubuntu-24.04` (the repository is public; the org's self-hosted runners don't serve public repositories).
 - **`publish.yml`** — runs on push to `main` and `vX.Y.Z` tags, gated on `ci.yml` passing first:
   - `main` push → builds/pushes the worker image tagged `edge` + `sha-<short>` to `ghcr.io/bentrallc/runner`.
   - `vX.Y.Z` tag push → additionally tags `X.Y.Z`/`X.Y`/`X`/`stable`, packages and pushes the Helm chart as an OCI artifact (`ghcr.io/bentrallc/charts/bentra-runner`) with its version stamped from the tag, and cuts a GitHub Release with notes extracted from the matching `## [X.Y.Z]` section of `CHANGELOG.md`.

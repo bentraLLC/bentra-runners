@@ -23,7 +23,7 @@ jobs:
   # vX.Y.Z tag → X.Y.Z + X.Y + X + stable + sha-* tags
   build-push:
     name: Build & push image
-    runs-on: [self-hosted, kubernetes, kind]
+    runs-on: ubuntu-24.04
     needs: [ci]
     permissions:
       contents: read
@@ -249,7 +249,7 @@ jobs:
   # Runs only on version tag pushes (vX.Y.Z).
   chart:
     name: Publish Helm chart
-    runs-on: [self-hosted, kubernetes, kind]
+    runs-on: ubuntu-24.04
     needs: [build-push]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -309,7 +309,7 @@ jobs:
   # Runs only on version tag pushes (vX.Y.Z), after chart is published.
   release:
     name: Create GitHub Release
-    runs-on: [self-hosted, kubernetes, kind]
+    runs-on: ubuntu-24.04
     needs: [build-push, chart]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
