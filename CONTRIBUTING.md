@@ -75,4 +75,4 @@ project. There is no separate contributor license agreement.
 ## Code of conduct
 
 This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). Report unacceptable
-behaviour to opensource@bentralabs.com.
+behaviour to contact@bentralabs.com.
