@@ -6,6 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- Licensed under Apache-2.0, with contributing guide (DCO sign-off), code of conduct, support
+  page, issue forms and third-party notices. The images carry `org.opencontainers.image.licenses`.
+- The sample workflow moved to `examples/github-smoke-test/`; the dev scripts to `scripts/dev/`.
 
 ## [0.25.2] - 2026-12-02
 

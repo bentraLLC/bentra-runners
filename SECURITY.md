@@ -4,7 +4,20 @@ The runner executes code that Bentra customers write. This page says what the ru
 enforces by itself, what the machine or cluster hosting it must add, and what is not
 protected at all.
 
-Report a vulnerability privately to security@bentralabs.com. Please don't open a public issue.
+## Reporting a vulnerability
+
+Report it privately, never in a public issue, pull request or discussion:
+
+- [Open a private security advisory](https://github.com/bentraLLC/bentra-runners/security/advisories/new) on this repository, or
+- email security@bentralabs.com.
+
+Include the runner version, the deployment mode and how to reproduce it. We acknowledge reports
+within three business days and keep you updated until a fix ships. Fixes go into the latest
+release; there are no backports to older minor versions. Please give us a reasonable time to
+release a fix before disclosing.
+
+The Bentra service itself (app.bentralabs.com) is out of scope for this repository; report its
+problems to security@bentralabs.com as well.
 
 ## What a workflow step is, and what it must never reach
 

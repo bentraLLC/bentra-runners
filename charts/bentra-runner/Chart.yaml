@@ -12,3 +12,5 @@ keywords:
 home: https://github.com/bentraLLC/bentra-runners
 sources:
   - https://github.com/bentraLLC/bentra-runners
+annotations:
+  artifacthub.io/license: Apache-2.0

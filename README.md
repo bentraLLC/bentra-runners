@@ -1,29 +1,57 @@
-# bentra-runners
+# Bentra Runners
 
-Bentra workflow runner — deploy ephemeral workers via Kubernetes (KEDA) or Docker.
+[![CI](https://github.com/bentraLLC/bentra-runners/actions/workflows/ci.yml/badge.svg)](https://github.com/bentraLLC/bentra-runners/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/bentraLLC/bentra-runners)](https://github.com/bentraLLC/bentra-runners/releases/latest)
+[![License](https://img.shields.io/github/license/bentraLLC/bentra-runners)](LICENSE)
 
-## Images
+The self-hosted runner for [Bentra](https://bentralabs.com) workflows: the images, the Docker
+orchestrator and the Helm chart that execute Bentra jobs on your own infrastructure.
 
-| Image | Purpose |
-|-------|---------|
-| `ghcr.io/bentrallc/runner:<version>` | Worker — executes workflow jobs |
-| `ghcr.io/bentrallc/orchestrator:<version>` | Docker orchestrator — manages worker pool |
+## About
 
----
+Bentra is a workflow automation platform: teams turn infrastructure tasks into forms,
+approvals and runs. The Bentra service (the control plane at app.bentralabs.com) schedules the
+work; **runners** do it, inside your network, next to the systems they change.
 
-## Quick Start — Docker
+A runner polls Bentra over outbound HTTPS only (no inbound ports, no message broker), claims a
+job, downloads the exact workflow version it was given and verifies its checksum, runs the
+steps, and streams logs and results back. Secrets are fetched per job and never stored on the
+runner. This repository is open source so you can read, audit and build exactly what runs in
+your environment.
 
-The Docker orchestrator polls the Bentra API and spawns a fresh worker container per job, up to a configurable concurrency limit. It holds the runner token; each job's container gets only its job, runs with no capabilities, a read-only root filesystem and memory / CPU / process limits, and is removed when the job ends. Read [SECURITY.md](SECURITY.md) before running it for real workloads: the orchestrator needs the Docker socket, so give it a host of its own.
+You need a Bentra organization and a runner pool token (`rnr_...`) from **Settings > Runner pools**
+to use it. The Bentra service itself is not part of this repository.
+
+## Available images
+
+| Artifact | Location | Platforms | Purpose |
+|---|---|---|---|
+| Runner | `ghcr.io/bentrallc/runner:<version>` | linux/amd64, linux/arm64 | Executes workflow jobs. [Included software](docs/software.md) |
+| Orchestrator | `ghcr.io/bentrallc/orchestrator:<version>` | linux/amd64, linux/arm64 | Docker hosts: spawns one confined runner container per job |
+| Helm chart | `oci://ghcr.io/bentrallc/charts/bentra-runner` | Kubernetes | Claimer/executor pods as a Deployment or KEDA `ScaledJob` |
+| Linux VM | [`runners/install.sh`](runners/install.sh) | x86_64, arm64 | systemd service, for development and small setups |
+
+Tags: `X.Y.Z` (immutable), `X.Y`, `X` and `stable` (latest release), `edge` (latest `main`, not
+for production). The latest version is on the [releases page](https://github.com/bentraLLC/bentra-runners/releases/latest).
+
+## Quick start: Kubernetes (Helm)
 
 ```bash
-# 1. Pull images (use the same version for both)
-docker pull ghcr.io/bentrallc/runner:<version>
-docker pull ghcr.io/bentrallc/orchestrator:<version>
+helm install bentra-runner oci://ghcr.io/bentrallc/charts/bentra-runner \
+  --set runner.token=rnr_... \
+  --set runner.controlPlane=https://app.bentralabs.com
+```
 
-# 2. Create the shared network (once)
+`keda.enabled=true` runs one pod per job (KEDA `ScaledJob`) instead of a Deployment. Every
+setting is in [`charts/bentra-runner/values.yaml`](charts/bentra-runner/values.yaml).
+
+## Quick start: Docker
+
+The orchestrator needs the Docker socket, so give it a host of its own. Read
+[SECURITY.md](SECURITY.md) before running it for real workloads.
+
+```bash
 docker network create bentra-runners
-
-# 3. Run the orchestrator
 docker run -d \
   --name bentra-orchestrator \
   --network bentra-runners \
@@ -39,150 +67,86 @@ docker run -d \
   ghcr.io/bentrallc/orchestrator:<version>
 ```
 
-Both images are signed; check them before running (`cosign verify ghcr.io/bentrallc/orchestrator:<version> --certificate-identity-regexp '^https://github.com/bentraLLC/bentra-runners/' --certificate-oidc-issuer https://token.actions.githubusercontent.com`, the same for `runner`). To build them from source instead: `docker build -t bentra-runner:latest runners/` and `docker build -t bentra-orchestrator:latest -f runners/Dockerfile.orchestrator runners/`.
+Use the same version for both images. Orchestrator settings, isolation details and the
+Kubernetes pod layout: [docs/deployment-modes.md](docs/deployment-modes.md).
 
-`docker stop` lets the orchestrator finish the jobs it has claimed (hence the long stop
-timeout). For a local Bentra over plain HTTP, set `BENTRA_API_URL=http://host.docker.internal:8000`
-and `BENTRA_TLS_VERIFY=false`: without the second, the runner refuses to send its token
-unencrypted. `./dev-docker.sh` does both.
+## Software and image support
 
-### Orchestrator environment variables
+The runner image ships Python 3.12–3.14 with uv, Node.js 22 with npm, git, curl, jq, kubectl,
+and Terraform / OpenTofu (any version through `tools:` in workflow.yml). The full list, with
+versions, is in [docs/software.md](docs/software.md).
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BENTRA_API_URL` | required | Bentra control-plane URL |
-| `BENTRA_RUNNER_TOKEN` | required | Runner pool token (`rnr_...`) |
-| `BENTRA_MAX_REPLICAS` | `5` | Max concurrent worker containers (hard cap: 10) |
-| `BENTRA_RUNNER_IMAGE` | `bentra-runner:latest` | Worker image to spawn (set it to `ghcr.io/bentrallc/runner:<version>`) |
-| `BENTRA_RUNNER_NAME` | hostname | Runner name shown in Bentra UI |
-| `BENTRA_RUNNER_LABELS` | `""` | Comma-separated labels for job targeting |
-| `DOCKER_NETWORK` | `bridge` | Docker network worker containers join |
-| `BENTRA_TLS_VERIFY` | `true` | `false` only for local development (allows `http://` and unverified certificates) |
-| `BENTRA_WORKER_MEMORY` | `2g` | Memory limit of each job container (no swap on top) |
-| `BENTRA_WORKER_CPUS` | `2` | CPU limit of each job container |
-| `BENTRA_WORKER_PIDS` | `1024` | Process limit of each job container |
-| `BENTRA_WORKER_TMP_SIZE` | `1g` | Size of each job container's in-memory `/tmp` |
-| `BENTRA_WORKER_READ_ONLY` | `true` | `false` gives job containers a writable root filesystem |
-| `POLL_INTERVAL` | `5` | Seconds between API polls when idle |
-| `LOG_LEVEL` | `INFO` | Logging level |
+The runner installs nothing else for a workflow: steps install what they need themselves
+(`uv`, `npm`, user-prefix installers), and anything every job needs can go in
+[your own image built from ours](docs/software.md#building-your-own-image).
 
-### Monitoring worker containers
+**Adding a tool to the image.** We add a tool when many workflows need it, it needs root to
+install, or installing it per job is slow, and when it has a license that allows
+redistribution. Ask with a [tool request](https://github.com/bentraLLC/bentra-runners/issues/new?template=tool-request.yml).
+Preinstalled versions are bumped on a regular basis; old versions are removed with a note in
+the [changelog](CHANGELOG.md) at least one minor release ahead.
 
-```bash
-# Watch active workers
-docker ps --filter label=bentra.managed=orchestrator
+## Releases and support policy
 
-# Follow orchestrator logs
-docker logs -f bentra-orchestrator
-```
-
----
-
-## Quick Start — Kubernetes (Helm)
+- Versions follow [Semantic Versioning](https://semver.org). [CHANGELOG.md](CHANGELOG.md) lists
+  every release; the GitHub Release carries the same notes.
+- Images are rebuilt only at release; a weekly scan watches the released `stable` image.
+- **Supported versions**: fixes, including security fixes, go into the latest release. Bentra
+  enforces a minimum runner version: a runner below it is refused jobs, and the runner pool
+  page in Bentra shows when an upgrade is due. Upgrade regularly.
+- Every image is signed with Sigstore cosign (keyless, from this repository's release workflow)
+  and ships an SBOM and provenance. Verify before you run it:
 
 ```bash
-helm install bentra-runner oci://ghcr.io/bentrallc/charts/bentra-runner \
-  --set runner.token=rnr_... \
-  --set runner.controlPlane=https://app.bentralabs.com \
-  --set image.tag=0.25.0
+cosign verify ghcr.io/bentrallc/runner:<version> \
+  --certificate-identity-regexp '^https://github.com/bentraLLC/bentra-runners/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-For local Kind cluster development:
+## How to interact with the repository
 
-```bash
-cd runners
-./deploy.sh --kind desktop
-```
+- **Bug**: [open a bug report](https://github.com/bentraLLC/bentra-runners/issues/new?template=bug-report.yml) with the version and deployment mode. Never paste tokens or secrets.
+- **Tool request**: [ask for a tool in the image](https://github.com/bentraLLC/bentra-runners/issues/new?template=tool-request.yml).
+- **Feature request**: [suggest a change](https://github.com/bentraLLC/bentra-runners/issues/new?template=feature-request.yml).
+- **Question**: [Discussions](https://github.com/bentraLLC/bentra-runners/discussions).
+- **Security vulnerability**: report it privately, see [SECURITY.md](SECURITY.md).
+- **Contributing**: pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Commits need a DCO sign-off.
+- **Help with your Bentra account or workflows**: see [SUPPORT.md](SUPPORT.md).
 
----
+## FAQ
 
-## Worker modes
+**Which deployment mode should I use?** Helm on Kubernetes for production; the Docker
+orchestrator on a dedicated Docker host; `install.sh` and `worker.py` for development only
+(steps there share a process with the runner token). See [SECURITY.md](SECURITY.md).
 
-Workflow steps never run in a process that holds the runner token (`rnr_...`). Bentra
-serves a job's secrets, code and logs to whoever presents that job's attempt token, which
-the claim hands out; the runner token only claims jobs.
+**How do I pin a version?** Use an `X.Y.Z` tag, or better, the image digest you verified with
+cosign. Avoid `edge` in production.
 
-| Mode | Command | Use case |
-|------|---------|----------|
-| Claimer + executor | `--claimer` and `--executor` (`--once` for one job) in two containers of one pod | Helm chart, Deployment and KEDA ScaledJob |
-| Prefetched | `BENTRA_PREFETCHED_JOB_FILE` (a job file, deleted once read) | Spawned by the Docker orchestrator, which keeps the token |
-| Continuous / ephemeral | `python worker.py --continuous` / `python worker.py` | Local development only: steps share the process that holds the token |
+**What does the runner need from the network?** Outbound HTTPS to your Bentra URL, plus
+whatever your steps reach (package indexes, cloud APIs, Git hosts). Nothing connects in.
 
-In a claimer/executor pod (`runners/handoff.py`) the claimer (uid 1000) holds the token,
-claims a job, writes it to a directory the executor can only read, and heartbeats it. The
-executor (uid 1001, no token, read-only root filesystem) runs the job in a child process;
-then its PID-1 supervisor kills every other process in the container and wipes
-`/workspace`, `/tmp` and the home directory before it releases the handoff lock, so nothing
-one job left behind sees the next. Terraform and OpenTofu versions install into the wiped
-home (`TFENV_CONFIG_DIR`, `TOFUENV_CONFIG_DIR`; the versions the image ships are linked in,
-not downloaded); snapshot archives stay cached in `/cache` (re-hashed on every use).
+**We use a proxy or a private CA.** Build your own image with the CA added
+([example](docs/software.md#building-your-own-image)); proxy variables can be set on the
+chart's `extraEnv` or as workflow variables for the steps.
 
-Module environments are kept across jobs in `/sealed`, which only a third container, the
-cache keeper (uid 1002, no token, never runs workflow or module code), can write
-(`runners/sealing.py`). The supervisor builds a missing environment before the job's own
-process starts, kills what the build left running, and has the keeper copy it; the executor
-reads the cache and can't change it. `cache.epoch` in the chart values rebuilds everything;
-`cache.existingClaim` shares the cache between pods. Without the cache (KEDA one-job pods,
-Docker and local modes, `cache.enabled: false`) environments are built per job.
+**Can a workflow step read the runner token?** No. In both production modes steps run in a
+different container from the token, under a different user. [SECURITY.md](SECURITY.md)
+explains what is and isn't protected.
 
-## What the image provides
+**Where is the Bentra server code?** Bentra is a hosted service and its control plane is not
+open source. The protocol the runner speaks is implemented in [`runners/worker.py`](runners/worker.py).
 
-Python 3.12, 3.13 and 3.14, `uv`, Node.js 22 with npm, git, curl, jq, kubectl, and
-Terraform / OpenTofu through `tools:` in workflow.yml. The runner installs nothing else for
-a workflow: its steps do, as the non-root step user, into the job's own directories.
-
-```yaml
-steps:
-  - name: Set up Python
-    run: |
-      uv venv --python 3.13
-      uv pip install -r requirements.txt
-  - name: Run
-    run: .venv/bin/python main.py
-```
-
-`uv tool install <tool>`, `npm install -g <package>` and installers that take a user prefix
-put commands on the step's `PATH` (`$HOME/.local/bin`, `$HOME/.npm-global/bin`). Variables
-and secrets are in every step's environment, so a private index is
-`UV_INDEX_URL` / `NPM_CONFIG_REGISTRY` set as a workflow variable.
-
-For system packages, certificates or tools every job needs, build your own image from this
-one and set `image.repository` / `image.tag`:
-
-```dockerfile
-FROM ghcr.io/bentrallc/runner:0.24.1
-USER root
-RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
-    && rm -rf /var/lib/apt/lists/*
-COPY corp-root-ca.crt /usr/local/share/ca-certificates/
-RUN update-ca-certificates
-USER appuser
-```
-
-Keep the users (uid 1000, 1001 and 1002), `/app` and the entrypoint as they are.
-
----
-
-## Repository structure
+## Repository layout
 
 ```
-bentra-runners/
-├── runners/
-│   ├── Dockerfile              # Worker image (terraform, tofu, kubectl)
-│   ├── Dockerfile.orchestrator # Orchestrator image (lightweight)
-│   ├── worker.py               # Workflow runner
-│   ├── orchestrator.py         # Docker orchestrator
-│   └── kubernetes_deployment/  # Supporting K8s manifests (RBAC, pushgateway); deploy runners with the Helm chart
-├── charts/
-│   └── bentra-runner/          # Helm chart
-├── docker-compose.yml          # Local Docker setup
-├── .github/workflows/          # CI/CD pipelines
-├── VERSION                     # Single source of truth for versioning
-└── CHANGELOG.md
+runners/            Runner and orchestrator source, Dockerfiles, install.sh, tests
+charts/             Helm chart (bentra-runner)
+docs/               Included software, deployment modes
+examples/           Sample workflows
+scripts/dev/        Local development (Kind, Docker)
 ```
 
-## Links
+## License
 
-- [Runner source](runners/)
-- [Helm chart](charts/bentra-runner/)
-- [Changelog](CHANGELOG.md)
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). "Bentra" and the Bentra logo
+are trademarks of Bentra LLC and are not covered by the license.

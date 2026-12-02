@@ -15,7 +15,7 @@ bentra-runners/
 ├── runners/                    # Worker + orchestrator source (see runners/CLAUDE.md)
 │   ├── worker.py                 Main runner: polls jobs, prepares the version (snapshot or files), executes workflow steps
 │   ├── orchestrator.py           Docker orchestrator: spawns ephemeral worker containers (no runner token; it heartbeats them)
-│   ├── handoff.py                Claimer/executor split: the runner token never reaches a step (audit H2)
+│   ├── handoff.py                Claimer/executor split: the runner token never reaches a step
 │   ├── Dockerfile                Worker image (Python 3.12-slim, uv, Node 22, kubectl, tfenv/tofuenv)
 │   ├── Dockerfile.orchestrator   Orchestrator image (lightweight, no IaC tooling)
 │   ├── kubernetes_deployment/    Supporting K8s manifests (RBAC, pushgateway); runners deploy only via the Helm chart
@@ -24,8 +24,8 @@ bentra-runners/
 │   └── tests/                    pytest suite
 ├── charts/bentra-runner/       # Helm chart (production deploy path, published as OCI to GHCR)
 ├── docker-compose.yml          # Local orchestrator + Docker socket wiring
-├── dev-deploy.sh                Build → kind load → helm upgrade, for testing worker changes on Kind
-├── dev-docker.sh                Build both images → docker compose up, for local Docker orchestrator dev
+├── scripts/dev/                 dev-deploy.sh (build → kind load → helm upgrade) and dev-docker.sh (both images → docker compose up)
+├── examples/                    Sample workflows (github-smoke-test: GitHub API round-trip)
 ├── SECURITY.md                 # Threat model: what the runner enforces, what the host must provide
 ├── VERSION                     # Single source of truth for the released version
 └── CHANGELOG.md                # Keep a Changelog format; release notes are extracted from here
@@ -36,15 +36,14 @@ bentra-runners/
 ### Local dev — Kubernetes (Kind)
 ```bash
 export BENTRA_RUNNER_TOKEN=rnr_...
-./dev-deploy.sh                 # build image, kind load, helm upgrade --install
+scripts/dev/dev-deploy.sh                 # build image, kind load, helm upgrade --install
 # env overrides: KIND_CLUSTER, REPLICAS, CONTROL_PLANE
 ```
-See the `local-k8s-setup` skill for how this repo's Kind deployment relates to the `desktop` cluster and other Bentra repos.
 
 ### Local dev — Docker orchestrator
 ```bash
 export BENTRA_RUNNER_TOKEN=rnr_...
-./dev-docker.sh                 # builds both images, then `docker compose up`
+scripts/dev/dev-docker.sh                 # builds both images, then `docker compose up`
 # SKIP_BUILD=1 to skip rebuilding images
 ```
 

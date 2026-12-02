@@ -26,6 +26,7 @@ ENV RUNNER_VERSION=${RUNNER_VERSION}
 LABEL org.opencontainers.image.source=https://github.com/bentraLLC/bentra-runners
 LABEL org.opencontainers.image.description="Bentra Docker orchestrator"
 LABEL org.opencontainers.image.version=${RUNNER_VERSION}
+LABEL org.opencontainers.image.licenses=Apache-2.0
 
 # No USER here on purpose: the orchestrator's one job is to drive the Docker socket, and
 # whoever can do that controls the host whatever uid it runs as. To run it unprivileged

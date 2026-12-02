@@ -8,7 +8,7 @@
 #   docker compose up --build
 #
 # Or use dev-docker.sh which handles building both images first:
-#   ./dev-docker.sh
+#   scripts/dev/dev-docker.sh
 
 services:
   orchestrator:

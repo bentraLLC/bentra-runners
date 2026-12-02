@@ -1,0 +1,53 @@
+name: Bug report
+description: The runner, orchestrator or Helm chart does something wrong.
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Never paste a runner token (`rnr_...`), an attempt token or a secret value.** Redact them from logs.
+        Security problems go to [a private advisory](https://github.com/bentraLLC/bentra-runners/security/advisories/new) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Runner version
+      description: Image tag or chart version (shown on the runner pool page in Bentra).
+      placeholder: "0.25.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Deployment mode
+      options:
+        - Helm chart (Deployment)
+        - Helm chart (KEDA ScaledJob)
+        - Docker orchestrator
+        - Linux VM (install.sh)
+        - Local development (worker.py)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest workflow.yml (or steps) that shows it.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Runner or orchestrator logs, and the step log from the run page. Redact tokens and secrets.
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Kubernetes version and distribution, Docker version, architecture (amd64/arm64), proxies or custom CAs.

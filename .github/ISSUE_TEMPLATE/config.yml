@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/bentraLLC/bentra-runners/security/advisories/new
+    about: Report privately. Never open a public issue for a vulnerability.
+  - name: Questions and discussion
+    url: https://github.com/bentraLLC/bentra-runners/discussions
+    about: Ask how to run, size or customize the runner.
+  - name: Bentra documentation
+    url: https://docs.bentralabs.com
+    about: Workflows, runner pools and the Bentra service.

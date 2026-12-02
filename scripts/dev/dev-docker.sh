@@ -6,7 +6,7 @@
 #
 # Usage:
 #   export BENTRA_RUNNER_TOKEN=rnr_...
-#   ./dev-docker.sh
+#   scripts/dev/dev-docker.sh
 #
 # Env vars (all optional except BENTRA_RUNNER_TOKEN):
 #   BENTRA_API_URL        Control plane URL  (default: http://host.docker.internal:8000)
@@ -19,7 +19,7 @@
 set -euo pipefail
 
 RUNNER_IMAGE="${BENTRA_RUNNER_IMAGE:-bentra-runner:latest}"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'

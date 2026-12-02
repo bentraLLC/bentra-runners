@@ -11,6 +11,22 @@ permissions:
   contents: read
 
 jobs:
+  # Developer Certificate of Origin: every commit of a pull request is signed off (CONTRIBUTING.md).
+  dco:
+    name: DCO sign-off
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Every commit is signed off
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: .github/scripts/check_dco.sh "$BASE_SHA" "$HEAD_SHA"
+
   lint:
     name: Lint
     runs-on: ubuntu-24.04
@@ -50,7 +66,7 @@ jobs:
       # passes).
       - name: Shell scripts (shellcheck)
         run: |
-          for file in runners/install.sh runners/deploy.sh dev-deploy.sh dev-docker.sh; do
+          for file in runners/install.sh runners/deploy.sh scripts/dev/dev-deploy.sh scripts/dev/dev-docker.sh; do
             docker run --rm -i koalaman/shellcheck:v0.10.0 -S warning -s bash - < "$file"
           done
 

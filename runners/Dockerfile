@@ -112,6 +112,7 @@ ENV RUNNER_VERSION=${RUNNER_VERSION}
 LABEL org.opencontainers.image.source=https://github.com/bentraLLC/bentra-runners
 LABEL org.opencontainers.image.description="Bentra workflow runner"
 LABEL org.opencontainers.image.version=${RUNNER_VERSION}
+LABEL org.opencontainers.image.licenses=Apache-2.0
 
 # Ensure version managers are in PATH
 ENV PATH="/opt/tfenv/bin:/opt/tofuenv/bin:${PATH}"
