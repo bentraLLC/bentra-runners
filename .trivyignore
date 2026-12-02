@@ -8,3 +8,8 @@ CVE-2026-97687
 CVE-2026-97689
 GHSA-6v7p-g79w-8964
 CVE-2026-114613
+
+# node-tar bundled inside npm (npm/node_modules/tar): the latest npm 11 still depends on
+# tar ^7.5.22 and the fix is only in tar 8. A hang in UnpackSync when an entry fails; it only
+# affects `npm install` that a step runs, inside that job's own container.
+CVE-2026-140252
