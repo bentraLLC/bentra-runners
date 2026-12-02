@@ -13,6 +13,12 @@ A production-readiness pass: the Docker orchestrator now confines each job's con
 claimed job is never lost without Bentra hearing about it, and the image and release pipeline
 are pinned and checked. See SECURITY.md for what the runner enforces and what the host must.
 
+### Added
+- **The Docker orchestrator is published** as `ghcr.io/bentrallc/orchestrator`, with the
+  runner's tags (`X.Y.Z`, `X.Y`, `X`, `stable`, `edge`, `sha-*`), for amd64 and arm64, scanned
+  on both, signed with cosign, with SBOM and provenance. Before, it had to be built from
+  source, and the `docker pull` Bentra showed for Docker runners failed.
+
 ### Security
 - **Docker orchestrator: job containers are confined.** No capabilities, `no-new-privileges`,
   read-only root filesystem, memory / CPU / process limits (`BENTRA_WORKER_MEMORY`,

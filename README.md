@@ -16,9 +16,9 @@ Bentra workflow runner — deploy ephemeral workers via Kubernetes (KEDA) or Doc
 The Docker orchestrator polls the Bentra API and spawns a fresh worker container per job, up to a configurable concurrency limit. It holds the runner token; each job's container gets only its job, runs with no capabilities, a read-only root filesystem and memory / CPU / process limits, and is removed when the job ends. Read [SECURITY.md](SECURITY.md) before running it for real workloads: the orchestrator needs the Docker socket, so give it a host of its own.
 
 ```bash
-# 1. Build images
-docker build -t bentra-runner:latest runners/
-docker build -t bentra-orchestrator:latest -f runners/Dockerfile.orchestrator runners/
+# 1. Pull images (use the same version for both)
+docker pull ghcr.io/bentrallc/runner:<version>
+docker pull ghcr.io/bentrallc/orchestrator:<version>
 
 # 2. Create the shared network (once)
 docker network create bentra-runners
@@ -34,10 +34,12 @@ docker run -d \
   -e BENTRA_API_URL=https://app.bentralabs.com \
   -e BENTRA_RUNNER_TOKEN=rnr_... \
   -e BENTRA_MAX_REPLICAS=5 \
-  -e BENTRA_RUNNER_IMAGE=bentra-runner:latest \
+  -e BENTRA_RUNNER_IMAGE=ghcr.io/bentrallc/runner:<version> \
   -e DOCKER_NETWORK=bentra-runners \
-  bentra-orchestrator:latest
+  ghcr.io/bentrallc/orchestrator:<version>
 ```
+
+Both images are signed; check them before running (`cosign verify ghcr.io/bentrallc/orchestrator:<version> --certificate-identity-regexp '^https://github.com/bentraLLC/bentra-runners/' --certificate-oidc-issuer https://token.actions.githubusercontent.com`, the same for `runner`). To build them from source instead: `docker build -t bentra-runner:latest runners/` and `docker build -t bentra-orchestrator:latest -f runners/Dockerfile.orchestrator runners/`.
 
 `docker stop` lets the orchestrator finish the jobs it has claimed (hence the long stop
 timeout). For a local Bentra over plain HTTP, set `BENTRA_API_URL=http://host.docker.internal:8000`
@@ -51,7 +53,7 @@ unencrypted. `./dev-docker.sh` does both.
 | `BENTRA_API_URL` | required | Bentra control-plane URL |
 | `BENTRA_RUNNER_TOKEN` | required | Runner pool token (`rnr_...`) |
 | `BENTRA_MAX_REPLICAS` | `5` | Max concurrent worker containers (hard cap: 10) |
-| `BENTRA_RUNNER_IMAGE` | `bentra-runner:latest` | Worker image to spawn |
+| `BENTRA_RUNNER_IMAGE` | `bentra-runner:latest` | Worker image to spawn (set it to `ghcr.io/bentrallc/runner:<version>`) |
 | `BENTRA_RUNNER_NAME` | hostname | Runner name shown in Bentra UI |
 | `BENTRA_RUNNER_LABELS` | `""` | Comma-separated labels for job targeting |
 | `DOCKER_NETWORK` | `bridge` | Docker network worker containers join |

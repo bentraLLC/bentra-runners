@@ -18,7 +18,7 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
-  # Build multi-arch image and push to GHCR.
+  # Build the multi-arch runner and orchestrator images and push them to GHCR.
   # main push  → edge + sha-* tags
   # vX.Y.Z tag → X.Y.Z + X.Y + X + stable + sha-* tags
   build-push:
@@ -64,6 +64,20 @@ jobs:
             # SHA tag — always included
             type=sha,prefix=sha-,format=short
             # edge — main branch only
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+
+      # The Docker orchestrator ships beside the runner, with the same tags.
+      - name: Extract orchestrator metadata
+        id: meta-orch
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: ghcr.io/bentrallc/orchestrator
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=sha,prefix=sha-,format=short
             type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build date (refreshes the image's OS packages once a day)
@@ -124,8 +138,8 @@ jobs:
           skip-files: /usr/local/bin/kubectl
           exit-code: "1"
 
-      # The orchestrator image isn't published (docker-compose / dev-docker.sh build it), but
-      # it runs customer jobs in Docker mode, so it gets the same gate.
+      # The orchestrator holds the pool token and drives the Docker socket in Docker mode: the
+      # same gate as the runner, on both platforms.
       - name: Build orchestrator for scanning
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
@@ -143,6 +157,28 @@ jobs:
         with:
           version: v0.75.0
           image-ref: orchestrator:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: "1"
+
+      - name: Build orchestrator for scanning (arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: runners/
+          file: runners/Dockerfile.orchestrator
+          platforms: linux/arm64
+          load: true
+          tags: orchestrator:scan-arm64
+          build-args: |
+            RUNNER_VERSION=${{ steps.meta.outputs.version }}
+            APT_REFRESH=${{ steps.date.outputs.day }}
+
+      - name: Scan orchestrator arm64 image (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          version: v0.75.0
+          image-ref: orchestrator:scan-arm64
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           trivyignores: .trivyignore
@@ -176,7 +212,7 @@ jobs:
 
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
       # Keyless: signed with this workflow's GitHub identity, recorded in Rekor.
-      # Verify: cosign verify ghcr.io/bentrallc/runner@<digest> \
+      # Verify: cosign verify ghcr.io/bentrallc/{runner,orchestrator}@<digest> \
       #   --certificate-identity-regexp '^https://github.com/bentraLLC/bentra-runners/' \
       #   --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - name: Sign image
@@ -185,6 +221,29 @@ jobs:
         run: |
           cosign sign --yes "ghcr.io/bentrallc/runner@${DIGEST}"
           echo "Image: \`ghcr.io/bentrallc/runner@${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and push orchestrator
+        id: push-orch
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: runners/
+          file: runners/Dockerfile.orchestrator
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta-orch.outputs.tags }}
+          labels: ${{ steps.meta-orch.outputs.labels }}
+          build-args: |
+            RUNNER_VERSION=${{ steps.meta.outputs.version }}
+            APT_REFRESH=${{ steps.date.outputs.day }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Sign orchestrator image
+        env:
+          DIGEST: ${{ steps.push-orch.outputs.digest }}
+        run: |
+          cosign sign --yes "ghcr.io/bentrallc/orchestrator@${DIGEST}"
+          echo "Orchestrator: \`ghcr.io/bentrallc/orchestrator@${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
 
   # Package and push the Helm chart as an OCI artifact to GHCR.
   # Runs only on version tag pushes (vX.Y.Z).
