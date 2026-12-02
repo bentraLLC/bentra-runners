@@ -36,6 +36,15 @@ jobs:
               | docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -summary -ignore-missing-schemas
           done
 
+      # install.sh downloads the release named in it: a stale value installs old code or 404s.
+      - name: install.sh version matches VERSION
+        run: |
+          script_version="$(sed -n 's/^BENTRA_VERSION="\(.*\)"$/\1/p' runners/install.sh)"
+          if [ "$script_version" != "$(cat VERSION)" ]; then
+            echo "::error file=runners/install.sh::BENTRA_VERSION is '${script_version}', VERSION is '$(cat VERSION)'"
+            exit 1
+          fi
+
       # Files go in over stdin or `docker cp`, never a bind mount: the runner's Docker
       # daemon does not share its filesystem, and a mount would be empty (a scan of nothing
       # passes).

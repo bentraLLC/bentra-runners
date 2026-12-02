@@ -7,6 +7,21 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-02
+
+### Fixed
+- **The Linux VM installer works again.** `runners/install.sh` was pinned to release 0.1.0
+  and to a hand-kept file list, so every release's script downloaded 0.1.0 files and failed
+  with a 404. It now installs its own release (or `--version X.Y.Z`) from the tag's source
+  archive, copying every module in `runners/`; `--source DIR` installs from a local checkout.
+  CI fails when the script's version and `VERSION` differ.
+- **VM runners have the image's tools.** The installer adds uv, Node.js, kubectl, and
+  tfenv / tofuenv with the image's default Terraform and OpenTofu versions, all pinned and
+  checksummed as in the Dockerfile. Each instance gets a state directory
+  (`/var/lib/bentra-runner/<instance>`) for its home, workspaces and caches, the only place
+  besides its logs the service can write; code and venv belong to root, and Python
+  dependencies install with `--require-hashes`.
+
 ## [0.25.0] - 2026-11-25
 
 A production-readiness pass: the Docker orchestrator now confines each job's container, a

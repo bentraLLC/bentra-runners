@@ -78,7 +78,7 @@ with `--require-hashes`, so a hand-edited `requirements.txt` fails the build.
   - `main` push → builds/pushes the worker image tagged `edge` + `sha-<short>` to `ghcr.io/bentrallc/runner`.
   - `vX.Y.Z` tag push → additionally tags `X.Y.Z`/`X.Y`/`X`/`stable`, packages and pushes the Helm chart as an OCI artifact (`ghcr.io/bentrallc/charts/bentra-runner`) with its version stamped from the tag, and cuts a GitHub Release with notes extracted from the matching `## [X.Y.Z]` section of `CHANGELOG.md`.
 
-To cut a release: bump `VERSION`, add a dated section to `CHANGELOG.md` under `## [X.Y.Z]`, then push a `vX.Y.Z` tag.
+To cut a release: bump `VERSION` and `BENTRA_VERSION` in `runners/install.sh` (CI fails if they differ), add a dated section to `CHANGELOG.md` under `## [X.Y.Z]`, then push a `vX.Y.Z` tag.
 
 ## Architecture Notes
 
