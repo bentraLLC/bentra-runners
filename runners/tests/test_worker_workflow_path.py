@@ -313,7 +313,7 @@ class StepEnvironmentScrubTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             executor = WorkflowExecutor(tmp, {"region": "us"}, workflow_config={})
-            executor.openbao_secrets = {"DB_PASS": "s3cret"}
+            executor.run_secrets = {"DB_PASS": "s3cret"}
             with patch.dict("os.environ", {"BENTRA_RUNNER_TOKEN": "rnr_secret"}):
                 env = executor._prepare_environment()
 
