@@ -112,7 +112,7 @@ def test_a_bash_env_variable_cannot_run_code_before_the_step(tmp_path):
     hook = tmp_path / "hook.sh"
     hook.write_text(f"touch {marker}\n")
     executor = WorkflowExecutor(str(tmp_path), {})
-    executor.openbao_secrets = {"BASH_ENV": str(hook), "API_KEY": "value-1234"}
+    executor.run_secrets = {"BASH_ENV": str(hook), "API_KEY": "value-1234"}
     result = executor.execute_step("s", 'echo "key=$API_KEY bash_env=${BASH_ENV:-unset}"',
                                    step_index=1)
     assert result["status"] == "success"
@@ -193,7 +193,7 @@ def test_a_secret_cut_in_two_by_a_long_line_is_still_masked(tmp_path):
             "s", f"head -c {padding} /dev/zero | tr '\\0' 'a'; printf '%s' \"$S\"; "
                  f"head -c 100 /dev/zero | tr '\\0' 'b'; echo; echo after",
             step_index=1)
-        executor.openbao_secrets = {"S": secret}
+        executor.run_secrets = {"S": secret}
         if offset == 0:
             continue  # first pass only set the variable up
         sent = "".join(published)

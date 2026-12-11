@@ -116,7 +116,7 @@ class PublishTests(unittest.TestCase):
 class EnvironmentTests(unittest.TestCase):
     def test_bentra_datasets_cannot_be_overridden_by_a_secret(self):
         executor = WorkflowExecutor(
-            tempfile.gettempdir(), {}, openbao_secrets={"BENTRA_DATASETS": "/tmp/evil"}
+            tempfile.gettempdir(), {}, run_secrets={"BENTRA_DATASETS": "/tmp/evil"}
         )
         executor.datasets_dir = "/tmp/datasets_abc"
         self.assertEqual(executor._prepare_environment()["BENTRA_DATASETS"], "/tmp/datasets_abc")
@@ -236,7 +236,7 @@ class InputTests(unittest.TestCase):
 
     def test_bentra_inputs_env_set_after_secrets(self):
         executor = WorkflowExecutor(
-            tempfile.gettempdir(), {}, openbao_secrets={"BENTRA_INPUTS": "/tmp/evil"}
+            tempfile.gettempdir(), {}, run_secrets={"BENTRA_INPUTS": "/tmp/evil"}
         )
         executor.inputs_dir = "/tmp/inputs_abc"
         self.assertEqual(executor._prepare_environment()["BENTRA_INPUTS"], "/tmp/inputs_abc")

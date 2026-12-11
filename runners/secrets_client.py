@@ -9,7 +9,7 @@ from masking import mask_values
 class SecretsClient:
     """Fetch resolved variables for a run from the Bentra API.
 
-    Runners never talk to OpenBao. Bentra resolves variable collections and
+    Runners never talk to the secret store (Azure Key Vault). Bentra resolves variable collections and
     workflow variables server-side and returns plaintext values scoped
     to a RUNNING run that this runner's pool currently holds.
     """

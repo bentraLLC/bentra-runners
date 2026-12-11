@@ -101,8 +101,8 @@ runner re-fetches after a 401 and once a token is 30 minutes old.
 
 Variable collections and workflow variables follow the same model as
 VCS credentials: the job payload carries **no values and no secret-store paths**
-(the `openbao` block is deprecated and descriptive only). The runner never
-contacts OpenBao.
+The runner never contacts the secret store (Azure Key Vault); Bentra resolves
+the values server-side.
 
 - HTTP client: `runners/secrets_client.py` (`SecretsClient.fetch_run_secrets`)
 - Called once per job, after dependency install and before the first step
@@ -130,8 +130,8 @@ caller's pool, returns `404`.
 ## Runner behaviour
 
 - Keys are upper-cased and injected into the step environment.
-- The runner's own credentials (`BENTRA_RUNNER_TOKEN`, any `OPENBAO_*`/`BAO_*`/
-  `VAULT_*`) are stripped from the environment handed to user steps
-  (`worker.py::child_env_base`).
+- The runner's own credentials (`BENTRA_RUNNER_TOKEN`) and any legacy secret-store
+  variables a host may still set (`OPENBAO_*`/`BAO_*`/`VAULT_*`) are stripped from
+  the environment handed to user steps (`worker.py::child_env_base`).
 - A failed fetch fails the job with `Secret fetch failed: …`, published to the
   run log as a `Runner` stderr line.

@@ -130,15 +130,6 @@ config:
   # Set to "false" when using self-signed certs or plain HTTP in local dev
   tlsVerify: "true"
 
-# DEPRECATED (0.4.0): runners no longer contact OpenBao. Variables are resolved
-# by the Bentra control plane and fetched per run over the runner API. These
-# keys are ignored and kept only so existing values files keep rendering.
-openbao:
-  addr: ""
-  authMethod: "kubernetes"
-  k8sAuthPath: "kubernetes"
-  k8sRole: "workflow-runner"
-
 # DEPRECATED (0.25.0): the runner pushes no metrics. Ignored; kept so existing values files
 # keep rendering.
 pushgateway:

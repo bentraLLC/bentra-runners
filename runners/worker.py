@@ -116,7 +116,8 @@ KEPT_OUTPUT_CHARS = 10000
 POLL_RETRY_BASE_SECONDS = 5
 POLL_RETRY_MAX_SECONDS = 60
 
-# Runner credentials that must never be visible to user-authored steps.
+# Runner credentials that must never be visible to user-authored steps. The prefixes are
+# legacy OpenBao/Vault variables a host may still set; the runner itself uses none of them.
 _STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN", "BENTRA_PREFETCHED_JOB",
                       "BENTRA_PREFETCHED_JOB_FILE"}
 _STEP_ENV_DENY_PREFIXES = ("OPENBAO_", "BAO_", "VAULT_")
@@ -374,7 +375,7 @@ class ToolVersionManager:
 class WorkflowExecutor:
     """Handles execution of workflow steps"""
 
-    def __init__(self, workspace_dir, form_data, workflow_config=None, timeout=EXECUTION_TIMEOUT, execution_id=None, workflow_id=None, openbao_secrets=None, log_publisher=None):
+    def __init__(self, workspace_dir, form_data, workflow_config=None, timeout=EXECUTION_TIMEOUT, execution_id=None, workflow_id=None, run_secrets=None, log_publisher=None):
         self.workspace_dir = Path(workspace_dir)
         self.form_data = form_data
         self.workflow_config = workflow_config or {}
@@ -383,7 +384,7 @@ class WorkflowExecutor:
         self.tool_manager = ToolVersionManager()
         self.execution_id = execution_id
         self.workflow_id = workflow_id
-        self.openbao_secrets = openbao_secrets or {}
+        self.run_secrets = run_secrets or {}
         self.variables = {}  # env name -> value, "Treat as JSON" ones parsed (SecretsClient)
         self.log_publisher = log_publisher
         self.datasets_dir = None  # set by process_job when the workflow declares datasets
@@ -423,7 +424,7 @@ class WorkflowExecutor:
         # Run variables override form_data (higher priority). Names a shell or the dynamic
         # loader would act on are never exported (input_env.variable_env_name); they stay
         # readable in bento_variables.json.
-        for key, value in self.openbao_secrets.items():
+        for key, value in self.run_secrets.items():
             if variable_env_name(key) is not None:
                 env[key] = str(value)  # already uppercased
 
@@ -1381,7 +1382,7 @@ class WorkflowRunner:
             for line in note.get("lines") or []:
                 log(str(line))
         error = modules.prepare(log, BuildContext(
-            variables=dict(executor.openbao_secrets),
+            variables=dict(executor.run_secrets),
             secret_names=frozenset(self.secrets_client.secret_names),
             workflow_id=str(job.get("workflow_id") or ""),
         ))
@@ -1445,13 +1446,13 @@ class WorkflowRunner:
         # Resolved variables come from Bentra, scoped to this run. The runner
         # never contacts the secret store directly.
         try:
-            executor.openbao_secrets = self.secrets_client.fetch_run_secrets(job_id)
+            executor.run_secrets = self.secrets_client.fetch_run_secrets(job_id)
             executor.variables = self.secrets_client.variables
         except RuntimeError as e:
             _fail(result, f"Secret fetch failed: {e}")
             return False
         masking.add_active(self.secrets_client.secret_values)
-        refused = sorted(name for name in executor.openbao_secrets
+        refused = sorted(name for name in executor.run_secrets
                          if variable_env_name(name) is None)
         if refused:
             notice = (f"Variables not exported as env vars (a shell or the loader would act "
