@@ -39,6 +39,9 @@ from http_retry import RunnerSession
 import approval_step
 import capabilities
 import image_tools
+from iac import api as iac_api, engines as iac_engines, spec as iac_spec
+from iac.plan_bundle import PLAN_KEY_ENV
+from iac.step import InfrastructureSteps
 import conditions
 import masking
 import module_expressions
@@ -117,8 +120,10 @@ POLL_RETRY_BASE_SECONDS = 5
 POLL_RETRY_MAX_SECONDS = 60
 
 # Runner credentials that must never be visible to user-authored steps.
+# RUNNER_PLAN_KEY encrypts saved plans (iac/plan_bundle.py): the runner reads it, no step
+# or engine process inherits it.
 _STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN", "BENTRA_PREFETCHED_JOB",
-                      "BENTRA_PREFETCHED_JOB_FILE"}
+                      "BENTRA_PREFETCHED_JOB_FILE", PLAN_KEY_ENV}
 _STEP_ENV_DENY_PREFIXES = ("OPENBAO_", "BAO_", "VAULT_")
 
 
@@ -839,6 +844,14 @@ def _step_shape_problem(steps) -> str:
     return ""
 
 
+def _operation_steps(job: dict):
+    """The steps Bentra sent for an operation started on a Stack (plan, apply, destroy,
+    refresh, validate): they run instead of the version's workflow.yml. None for any other
+    job."""
+    steps = job.get("steps")
+    return steps if isinstance(steps, list) and steps else None
+
+
 def _poll_retry_delay(failures: int) -> float:
     """Seconds to wait after the nth failed poll in a row: 5, 10, 20, 40, 60 ... with up
     to 20% taken off at random, so runners don't retry in step."""
@@ -990,6 +1003,8 @@ class WorkflowRunner:
         self._module_manager = None  # built on the first job with module steps
         self._modules = None  # the current job's module steps
         self._modules_dir = None  # where the current job's packages are extracted
+        self._engine_cache = None  # built on the first job with infrastructure steps
+        self._iac = None  # the current job's infrastructure steps
 
     def load_workflow(self, workspace_dir, workflow_file_path):
         """Load and parse workflow YAML file"""
@@ -1054,6 +1069,7 @@ class WorkflowRunner:
         self._declared_inputs = []
         self._modules = None
         self._modules_dir = None
+        self._iac = None
         self._outputs = {}  # step id -> outputs, for conditions, module inputs and later steps
         self._step_status = {}  # step id -> {outcome, conclusion}
         masking.clear_active()
@@ -1199,6 +1215,8 @@ class WorkflowRunner:
             if log_publisher is not None:
                 self._close_log_stream(log_publisher, result)
 
+            if self._iac is not None:
+                self._iac.close()
             for scratch in (datasets_dir, inputs_dir, self._modules_dir):
                 if scratch and os.path.exists(scratch):
                     shutil.rmtree(scratch, ignore_errors=True)
@@ -1258,8 +1276,14 @@ class WorkflowRunner:
                        run_dir=None):
         """Parse the workflow YAML, build the step plan and submit it to Bentra.
         ``workflow_file_path`` is relative to the workspace. Returns (workflow, plan) or
-        None on failure / veto."""
-        workflow = self.load_workflow(workspace_dir, workflow_file_path)
+        None on failure / veto. A Stack operation runs the steps Bentra sent instead."""
+        job = job or {}
+        operation_steps = _operation_steps(job)
+        if operation_steps is not None:
+            workflow = {"name": (job.get("stack") or {}).get("operation") or "Stack operation",
+                        "steps": operation_steps}
+        else:
+            workflow = self.load_workflow(workspace_dir, workflow_file_path)
         if not workflow:
             _fail(result, f"Failed to load or parse workflow YAML file at '{workflow_file_path}'")
             return None
@@ -1280,7 +1304,6 @@ class WorkflowRunner:
         if error or inputs_error:
             _fail(result, f"Invalid workflow YAML format: {error or inputs_error}")
             return None
-        job = job or {}
         dispatch_error = github_dispatch.validate_steps(
             [step for step in workflow["steps"] if isinstance(step, dict)],
             _job_form_data(job),
@@ -1295,6 +1318,11 @@ class WorkflowRunner:
         )
         if module_error:
             _fail(result, f"Invalid workflow YAML format: {module_error}")
+            return None
+        infrastructure_error = iac_spec.validate_steps(
+            [step for step in workflow["steps"] if isinstance(step, dict)], job.get("stack"))
+        if infrastructure_error:
+            _fail(result, f"Invalid workflow YAML format: {infrastructure_error}")
             return None
         approval_error = approval_step.validate_steps(
             [step for step in workflow["steps"] if isinstance(step, dict)])
@@ -1427,6 +1455,44 @@ class WorkflowRunner:
         })
         return step_result
 
+    def _infrastructure_steps(self, executor, steps, first_index, job):
+        """The job's infrastructure steps (iac/step.py). The engine gets the environment a
+        script step would, plus the Stack's own variables."""
+        if self._engine_cache is None:
+            self._engine_cache = iac_engines.EngineCache(iac_engines.default_cache_dir())
+        return InfrastructureSteps(
+            job=job, steps=steps, first_index=first_index,
+            run_dir=str(executor.workspace_dir),
+            api=iac_api.StackApi(BENTRA_API_URL, self._session, str(job.get("job_id") or "")),
+            engines=self._engine_cache,
+            environment=executor._prepare_environment,
+            stack_variables=self.secrets_client.stack_variables,
+            bentra_url=BENTRA_API_URL, tls_verify=BENTRA_TLS_VERIFY,
+            outputs=self._outputs, scratch_root=WORKSPACE_ROOT,
+        )
+
+    def _execute_infrastructure_step(self, step, index, remaining, log_publisher,
+                                     decision=None):
+        """Run one infrastructure step: validate, plan or apply (checked at plan time)."""
+        name = step.get("name") or "Unnamed step"
+        _publish_event(log_publisher, _step_start_event(index, name, iac_spec.KIND))
+
+        def publish_line(stream, text):
+            (logger.info if stream == "stdout" else logger.warning)(f"[{name}] {text}")
+            if log_publisher is not None:
+                log_publisher.publish_line(name, stream, text, step_index=index)
+
+        step_result = self._iac.execute(step, index, max(1.0, remaining), publish_line)
+        if decision is not None:
+            step_result["decision"] = decision
+        event = _step_end_event(
+            index, step_result["status"], exit_code=step_result["exit_code"],
+            tool_versions=step_result["tool_versions"], decision=decision)
+        if step_result["outputs"]:
+            event["outputs"] = step_result["outputs"]
+        _publish_event(log_publisher, event)
+        return step_result
+
     def _finish_setup(self, executor, job_id, log_publisher, result):
         """Tool versions + run secrets close out the "Set up job" step."""
         image_tools.link_image_tools()
@@ -1487,6 +1553,8 @@ class WorkflowRunner:
         run_failed_by = None  # first failure the run reports: (message, index, status)
         failed_step = None  # name of the step that stopped the normal path
         executor.step_outputs = self._outputs
+        if iac_spec.uses_infrastructure(steps):
+            self._iac = self._infrastructure_steps(executor, steps, first_index, job)
         # An approved run continues at the step it stopped at (approval_step.py).
         resume = job.get("resume") if isinstance(job.get("resume"), dict) else None
         resume_at = resume.get("step_index") if resume else None
@@ -1526,6 +1594,9 @@ class WorkflowRunner:
                 handled_steps_count += 1
                 self._pause_for_approval(step, step_name, index, executor, job, result)
                 return
+            elif iac_spec.is_infrastructure_step(step):
+                step_result = self._execute_infrastructure_step(
+                    step, index, remaining, log_publisher, **_decision_argument(decision))
             elif module_step.is_module_step(step):
                 step_result = self._execute_module_step(
                     executor, step, index, remaining, log_publisher, job,

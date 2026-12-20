@@ -24,6 +24,9 @@ class SecretsClient:
         self.secret_values: tuple = ()
         self.variables: dict = {}
         self.secret_names: set = set()  # env names of the secret ones
+        # A run on a Stack: [{key, value, is_secret, category, hcl}] for the engine only
+        # (iac/variables.py); never part of a script step's environment.
+        self.stack_variables: list = []
 
     def fetch_run_secrets(self, run_id: str) -> dict[str, str]:
         """Return `{ENV_KEY: value}` for the run. Keys are uppercased for env injection.
@@ -71,6 +74,11 @@ class SecretsClient:
             if entry.get("is_secret"):
                 secrets.extend({raw, env[name]})
                 secret_names.add(name)
+        stack_variables = data.get("stack_variables")
+        self.stack_variables = stack_variables if isinstance(stack_variables, list) else []
+        secrets.extend(str(entry["value"]) for entry in self.stack_variables
+                       if isinstance(entry, dict) and entry.get("is_secret")
+                       and entry.get("value") not in (None, ""))
         self.secret_names = secret_names
         self.secret_values = mask_values(secrets)
         self.variables = typed

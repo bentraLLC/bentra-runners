@@ -2,11 +2,12 @@
 
 Index 0 is always the synthetic "Set up job" step (credentials, clone or local
 source, YAML parse, tool setup, secrets), then "Prepare modules" when a step calls a
-module, then one entry per ``workflow.yml`` step. The runner installs nothing for the
-workflow itself: its steps do.
+module, then one entry per ``workflow.yml`` step (or per step Bentra sent for a Stack
+operation). The runner installs nothing for the workflow itself: its steps do.
 """
 import github_dispatch
 import module_step
+from iac import spec as iac_spec
 
 SETUP_STEP_NAME = "Set up job"
 KIND_SETUP = "setup"
@@ -42,6 +43,11 @@ def build_step_plan(workflow: dict, publish_datasets: bool = False) -> list[dict
                            continue_on_error=step.get("continue_on_error", False)),
                 "module": module_step.plan_info(step),
             })
+            continue
+        if iac_spec.is_infrastructure_step(step):
+            plan.append(_planned(len(plan), step.get("name") or UNNAMED_STEP, iac_spec.KIND,
+                                 command=iac_spec.describe(step),
+                                 continue_on_error=step.get("continue_on_error", False)))
             continue
         dispatch = github_dispatch.is_dispatch_step(step)
         plan.append(
