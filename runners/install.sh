@@ -2,7 +2,7 @@
 # Bentra Runner — Linux VM installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/bentraLLC/bentra-runners/v0.25.2/runners/install.sh \
+#   curl -fsSL https://raw.githubusercontent.com/bentraLLC/bentra-runners/v0.26.0/runners/install.sh \
 #     | sudo bash -s -- --token rnr_... --url https://app.bentralabs.com
 #
 # Flags:
@@ -29,7 +29,7 @@ set -euo pipefail
 # Defaults
 # ──────────────────────────────────────────────────────────────
 # Kept equal to the repo's VERSION file (CI checks it): bump both when cutting a release.
-BENTRA_VERSION="0.25.2"
+BENTRA_VERSION="0.26.0"
 GITHUB_REPO="bentraLLC/bentra-runners"
 RUNNER_USER="bentra-runner"
 BASE_INSTALL_DIR="/opt/bentra-runner"
@@ -344,6 +344,13 @@ copy_runner_files() {
     cp "${src}"/*.py "${src}/requirements.txt" "$INSTALL_DIR/"
     chown root:root "$INSTALL_DIR"/*.py "${INSTALL_DIR}/requirements.txt"
     chmod 644 "$INSTALL_DIR"/*.py "${INSTALL_DIR}/requirements.txt"
+    # Infrastructure steps: the iac package and the publisher keys it verifies engines with.
+    rm -rf "${INSTALL_DIR}/iac"
+    mkdir -p "${INSTALL_DIR}/iac/keys"
+    cp "${src}"/iac/*.py "${INSTALL_DIR}/iac/"
+    cp "${src}"/iac/keys/*.asc "${INSTALL_DIR}/iac/keys/"
+    chown -R root:root "${INSTALL_DIR}/iac"
+    chmod -R u=rwX,go=rX "${INSTALL_DIR}/iac"
 }
 
 download_runner() {
@@ -375,7 +382,7 @@ setup_venv() {
     info "Installing Python dependencies..."
     "${venv_dir}/bin/pip" install --quiet --upgrade pip
     "${venv_dir}/bin/pip" install --quiet --require-hashes -r "${INSTALL_DIR}/requirements.txt"
-    "${venv_dir}/bin/python" -m compileall -q "$INSTALL_DIR"/*.py
+    "${venv_dir}/bin/python" -m compileall -q "$INSTALL_DIR"/*.py "${INSTALL_DIR}/iac"
     success "Virtual environment ready."
 }
 

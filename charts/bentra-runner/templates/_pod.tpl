@@ -16,6 +16,9 @@ values, without the keys below. */ -}}
 {{- $executorUid := ($v.executor | default dict).uid | default 1001 -}}
 {{- $cache := $v.cache | default dict -}}
 {{- $cacheUid := $cache.uid | default 1002 -}}
+{{- $iac := $v.infrastructure | default dict -}}
+{{- $iacMirror := $iac.mirror | default dict -}}
+{{- $planKey := $iac.planKeySecret | default dict -}}
 {{- /* The keeper never exits, so a one-job pod (which must complete) has none. */ -}}
 {{- $sealed := and (not $once) (ne (toString ($cache.enabled | default true)) "false") -}}
 {{- $cacheResources := $cache.resources | default (dict "requests" (dict "memory" "32Mi" "cpu" "20m") "limits" (dict "memory" "256Mi" "cpu" "500m")) -}}
@@ -131,6 +134,27 @@ containers:
         value: {{ $claimerUid | quote }}
       - name: BENTRA_SNAPSHOT_CACHE
         value: /cache/snapshots
+      # OpenTofu / Terraform releases for infrastructure steps: signature and checksum are
+      # checked again on every use.
+      - name: BENTRA_IAC_CACHE
+        value: /cache/iac
+      {{- with $iacMirror.opentofu }}
+      - name: RUNNER_IAC_MIRROR_OPENTOFU
+        value: {{ . | quote }}
+      {{- end }}
+      {{- with $iacMirror.terraform }}
+      - name: RUNNER_IAC_MIRROR_TERRAFORM
+        value: {{ . | quote }}
+      {{- end }}
+      {{- if $planKey.name }}
+      # Encrypts saved plans of Stacks on a customer state backend. The runner reads it;
+      # steps and the engine do not inherit it.
+      - name: RUNNER_PLAN_KEY
+        valueFrom:
+          secretKeyRef:
+            name: {{ $planKey.name | quote }}
+            key: {{ $planKey.key | default "RUNNER_PLAN_KEY" | quote }}
+      {{- end }}
       - name: BENTRA_CACHE_EPOCH
         value: {{ $cache.epoch | default "" | quote }}
       {{- if $sealed }}
@@ -246,7 +270,8 @@ volumes:
     emptyDir:
       medium: Memory
       sizeLimit: 256Mi
-  # Snapshot archives: kept across jobs (re-hashed on every use, so a step can't poison them).
+  # Snapshot archives and engine releases: kept across jobs (re-hashed on every use, so a
+  # step can't poison them).
   - name: cache
     {{- if $v.workspace.existingClaim }}
     persistentVolumeClaim:

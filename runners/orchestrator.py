@@ -85,6 +85,9 @@ WORKER_READ_ONLY: bool = (
 WORKER_UID = 1000
 WORKER_HOME = "/home/appuser"
 WORKER_WORKSPACE = "/workspace"
+# Settings of infrastructure steps (runners/iac/engines.py) a worker container inherits from
+# the orchestrator. Not RUNNER_PLAN_KEY: `docker inspect` shows a container's environment.
+IAC_PASSTHROUGH_ENV = ("RUNNER_IAC_MIRROR_OPENTOFU", "RUNNER_IAC_MIRROR_TERRAFORM")
 JOB_DIR = "/handoff"
 JOB_FILE_NAME = "job.json"
 MANAGED_LABEL = "bentra.managed"
@@ -354,6 +357,9 @@ class Orchestrator:
             "TFENV_CONFIG_DIR": f"{home}/.tfenv",
             "TOFUENV_CONFIG_DIR": f"{home}/.tofuenv",
         }
+        # Where infrastructure steps download engines from, when the operator set a mirror.
+        environment.update({name: os.environ[name] for name in IAC_PASSTHROUGH_ENV
+                            if os.environ.get(name)})
         return {
             "image": BENTRA_RUNNER_IMAGE,
             "name": container_name,

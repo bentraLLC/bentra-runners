@@ -140,8 +140,15 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Copy application code last (changes most frequently)
 COPY --chown=root:root --chmod=0644 worker.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py handoff.py step_env.py image_tools.py github_dispatch.py github_client.py github_step.py capabilities.py proc.py sealing.py env_prepare.py module_env.py module_expressions.py module_manager.py module_contract.py module_step.py module_auth.py conditions.py step_outputs.py approval_step.py ./
+# Infrastructure steps (docs/infrastructure-steps.md): the package and the publisher keys the
+# engines' release signatures are checked against.
+COPY --chown=root:root iac/ ./iac/
 # Compiled once here: the code directory is not writable at run time.
-RUN python3 -m compileall -q /app
+RUN chmod -R u=rwX,go=rX /app/iac && python3 -m compileall -q /app
+
+# An engine release whose signature can't be checked is refused (gpg is in this image; a
+# laptop without it only warns).
+ENV RUNNER_IAC_REQUIRE_SIGNATURE=true
 
 # Switch to non-root user for security. The code above belongs to root and is read-only to
 # every runner user: a step can't rewrite the runner it is running under.

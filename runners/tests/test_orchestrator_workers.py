@@ -310,3 +310,13 @@ def test_reporting_a_dead_container_does_not_hold_up_the_monitor(orch):
     for report in orch._reports:
         report.join(timeout=5)
     assert not any(report.is_alive() for report in orch._reports)
+
+
+def test_engine_mirror_settings_reach_the_worker_but_never_the_plan_key(orch, monkeypatch):
+    monkeypatch.setenv("RUNNER_IAC_MIRROR_OPENTOFU", "https://mirror.internal/tofu")
+    monkeypatch.setenv("RUNNER_PLAN_KEY", "c2VjcmV0")
+    monkeypatch.delenv("RUNNER_IAC_MIRROR_TERRAFORM", raising=False)
+    environment = spawn(orch).options["environment"]
+    assert environment["RUNNER_IAC_MIRROR_OPENTOFU"] == "https://mirror.internal/tofu"
+    assert "RUNNER_IAC_MIRROR_TERRAFORM" not in environment
+    assert "RUNNER_PLAN_KEY" not in environment

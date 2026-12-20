@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/bentrallc/runner
-  tag: "0.25.0"
+  tag: "0.26.0"
   # Pin the exact image, e.g. "sha256:..." (from the release notes or `cosign verify`).
   # When set, the image is pulled by digest and the tag is ignored.
   digest: ""
@@ -24,10 +24,28 @@ nameOverride: ""
 fullnameOverride: ""
 
 serviceAccount:
-  # Annotations to add to the service account (e.g. for AWS IRSA or GCP Workload Identity)
+  # Annotations to add to the service account: how a runner gets a cloud identity without
+  # stored credentials (AKS workload identity, EKS IRSA, GKE Workload Identity). See
+  # docs/cloud-authentication.md; AKS also needs podLabels.
   annotations: {}
   # Override the generated service account name
   name: ""
+
+# Infrastructure steps (OpenTofu / Terraform); docs/infrastructure-steps.md.
+infrastructure:
+  # Air-gapped pools: a base URL that serves the publisher's release files in the
+  # publisher's layout, in place of github.com (OpenTofu) and releases.hashicorp.com
+  # (Terraform). Signatures and checksums are verified all the same.
+  mirror:
+    opentofu: ""
+    terraform: ""
+  # Only for Stacks that keep their state in your own backend: a Secret you create whose
+  # key holds base64 of 32 random bytes (`openssl rand -base64 32`). The runner encrypts
+  # saved plans with it before they leave your network. Every runner of the pool needs the
+  # same key. Mounted in the executor only.
+  planKeySecret:
+    name: ""
+    key: "RUNNER_PLAN_KEY"
 
 # Deployment — always-on worker (default mode, no external dependencies)
 # The runner long-polls Bentra over HTTPS (outbound 443 only) and processes jobs as they arrive.
@@ -190,6 +208,9 @@ podAnnotations: {}
 #     ad.datadoghq.com/worker.logs: '[{"source":"bentra","service":"runner"}]'
 
 podLabels: {}
+# Example (AKS workload identity; docs/cloud-authentication.md):
+#   podLabels:
+#     azure.workload.identity/use: "true"
 
 # Extra environment variables injected into both containers. Steps can read them: never
 # put a secret here (use a Bentra variable collection).

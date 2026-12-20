@@ -12,7 +12,7 @@ body:
     attributes:
       label: Runner version
       description: Image tag or chart version (shown on the runner pool page in Bentra).
-      placeholder: "0.25.2"
+      placeholder: "0.26.0"
     validations:
       required: true
   - type: dropdown
