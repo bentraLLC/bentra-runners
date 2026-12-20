@@ -16,7 +16,9 @@ with it. Licenses: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 | Command-line tools | git, curl, wget, jq, unzip, gnupg, ca-certificates, build-essential | Debian packages |
 
 Other Terraform and OpenTofu versions are installed on demand when a workflow asks for them
-with `tools:` in workflow.yml.
+with `tools:` in workflow.yml. Infrastructure steps (`infrastructure: plan`) do not use these:
+the runner downloads the exact release the Stack pins and verifies its signature with gnupg
+([infrastructure-steps.md](infrastructure-steps.md)).
 
 ## Installing more in a step
 
@@ -45,7 +47,7 @@ one and set `image.repository` / `image.tag` in the chart (or `BENTRA_RUNNER_IMA
 Docker orchestrator):
 
 ```dockerfile
-FROM ghcr.io/bentrallc/runner:0.25.2
+FROM ghcr.io/bentrallc/runner:0.26.0
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
     && rm -rf /var/lib/apt/lists/*

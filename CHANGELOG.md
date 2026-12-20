@@ -10,6 +10,42 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   page, issue forms and third-party notices. The images carry `org.opencontainers.image.licenses`.
 - The sample workflow moved to `examples/github-smoke-test/`; the dev scripts to `scripts/dev/`.
 
+## [0.26.0] - 2026-12-20
+
+### Added
+- **Infrastructure steps.** A step with `infrastructure: validate | plan | apply` (or the
+  mapping form with `destroy`, `refresh_only`, `plan`) runs the Stack's OpenTofu or Terraform
+  in the workflow's working directory joined with the Stack's directory. For an operation
+  started on a Stack, the steps Bentra sends with the job run in place of `workflow.yml`.
+  `if:`, `approval:` and step outputs work as on any step: an apply with `approval:` pauses,
+  and the attempt that resumes applies the plan the earlier attempt saved. Bentra hands
+  Infrastructure runs only to runners at 0.26.0 or later.
+  [docs/infrastructure-steps.md](docs/infrastructure-steps.md)
+- **Verified engines.** The exact pinned release (OpenTofu 1.6.0+, Terraform up to 1.5.7) is
+  downloaded for the runner's platform, its `SHA256SUMS` signature checked with gpg against
+  publisher keys shipped in `runners/iac/keys/`, and the archive's sha256 checked, on every
+  use. Cached under `BENTRA_IAC_CACHE` (chart: `/cache/iac`). The image sets
+  `RUNNER_IAC_REQUIRE_SIGNATURE=true`. Mirrors for air-gapped pools:
+  `RUNNER_IAC_MIRROR_OPENTOFU`, `RUNNER_IAC_MIRROR_TERRAFORM`.
+- **State, plans, inventory.** Bentra-managed state through the engine's `http` backend
+  (`backend_override.tf.json` with an empty block, settings through `TF_HTTP_*`); a Stack on
+  your own `azurerm` / `s3` / `gcs` backend gets its settings written as sent, with no
+  credentials. Saved plans are uploaded with a summary that holds no values, and for a Stack
+  on your own backend encrypted first with `RUNNER_PLAN_KEY`. The Stack's resources and
+  outputs are reported after every apply.
+- **Stack variables** from the secrets call: Terraform variables in `bentra.auto.tfvars.json`
+  (0600), HCL values as `TF_VAR_*`, environment variables for the engine only.
+- An engine that reaches its time limit gets SIGINT and 120 seconds before SIGKILL, so it
+  can write its state. `timeout_minutes` (1 to 360) per infrastructure step.
+- Chart: `infrastructure.mirror.opentofu` / `.terraform` and `infrastructure.planKeySecret`.
+  The Docker orchestrator passes the mirror settings to its workers.
+- [docs/cloud-authentication.md](docs/cloud-authentication.md): how Infrastructure runs
+  authenticate to Azure, AWS and Google Cloud. Runner-native identity is the recommended way.
+
+### Changed
+- `RUNNER_PLAN_KEY` is never part of a step's environment.
+- The Linux VM installer copies the `iac` package.
+
 ## [0.25.2] - 2026-12-02
 
 ### Changed

@@ -58,6 +58,14 @@ job is for. Give a workflow only the variables it needs.
   the completion report and in the runner's own console log. Masking is by exact value: a step
   that prints a secret base64-encoded or reversed defeats it.
 - A step's output is streamed in bounded pieces; the runner keeps 10 KB of it.
+- Infrastructure steps ([docs/infrastructure-steps.md](docs/infrastructure-steps.md)): the
+  OpenTofu or Terraform release is run only after its checksum file's signature (publisher
+  keys shipped with the runner) and the archive's sha256 were verified, on every use, cached
+  copies included; the image refuses an engine whose signature can't be checked. The engine
+  gets a password that opens its own attempt's state and nothing else, never the attempt
+  token. Saved plans and `show -json` output are never logged; a plan for a Stack on your own
+  state backend leaves the runner only encrypted with `RUNNER_PLAN_KEY`, which no step or
+  engine process inherits. Applying a plan needs Bentra to release it (approved, not stale).
 
 **Docker orchestrator: each job container**
 - no Linux capabilities (`cap_drop: ALL`), `no-new-privileges`, never privileged, uid 1000
@@ -101,6 +109,11 @@ The runner cannot do these for itself.
 - Jobs of one pool are isolated from each other, but they share the pool's network position
   and, with Docker, the host kernel. Separate what must be separate into different pools on
   different hosts or node pools.
+- The engine runs your configuration, and that can run code (providers, `local-exec`,
+  `external`) with the engine's environment: the Stack's variables and whatever cloud
+  identity the runner has ([docs/cloud-authentication.md](docs/cloud-authentication.md)).
+  `RUNNER_PLAN_KEY` is kept out of every child's environment, but in the single-process
+  local mode a step runs as the same user as the process that holds it.
 - A running job can't be cancelled from Bentra yet: it ends by finishing, failing or timing out
   (`EXECUTION_TIMEOUT`, `STEP_TIMEOUT`).
 - The image ships Terraform 1.5.5 and older OpenTofu releases on purpose (workflows pin them).

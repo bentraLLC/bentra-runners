@@ -80,6 +80,12 @@ The runner installs nothing else for a workflow: steps install what they need th
 (`uv`, `npm`, user-prefix installers), and anything every job needs can go in
 [your own image built from ours](docs/software.md#building-your-own-image).
 
+**Infrastructure steps.** A step with `infrastructure: validate | plan | apply` runs the
+exact OpenTofu or Terraform release its Stack pins, downloaded and signature-verified by the
+runner, with state, saved plans and approval handled through Bentra:
+[docs/infrastructure-steps.md](docs/infrastructure-steps.md). How those runs authenticate to
+Azure, AWS or Google Cloud: [docs/cloud-authentication.md](docs/cloud-authentication.md).
+
 **Adding a tool to the image.** We add a tool when many workflows need it, it needs root to
 install, or installing it per job is slow, and when it has a license that allows
 redistribution. Ask with a [tool request](https://github.com/bentraLLC/bentra-runners/issues/new?template=tool-request.yml).
@@ -141,7 +147,7 @@ open source. The protocol the runner speaks is implemented in [`runners/worker.p
 ```
 runners/            Runner and orchestrator source, Dockerfiles, install.sh, tests
 charts/             Helm chart (bentra-runner)
-docs/               Included software, deployment modes
+docs/               Included software, deployment modes, infrastructure steps, cloud authentication
 examples/           Sample workflows
 scripts/dev/        Local development (Kind, Docker)
 ```

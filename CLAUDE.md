@@ -16,6 +16,7 @@ bentra-runners/
 │   ├── worker.py                 Main runner: polls jobs, prepares the version (snapshot or files), executes workflow steps
 │   ├── orchestrator.py           Docker orchestrator: spawns ephemeral worker containers (no runner token; it heartbeats them)
 │   ├── handoff.py                Claimer/executor split: the runner token never reaches a step
+│   ├── iac/                      Infrastructure steps: engine download + verification, state backend override, plans, inventory
 │   ├── Dockerfile                Worker image (Python 3.12-slim, uv, Node 22, kubectl, tfenv/tofuenv)
 │   ├── Dockerfile.orchestrator   Orchestrator image (lightweight, no IaC tooling)
 │   ├── kubernetes_deployment/    Supporting K8s manifests (RBAC, pushgateway); runners deploy only via the Helm chart
