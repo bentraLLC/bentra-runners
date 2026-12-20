@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from iac.errors import IacError
@@ -20,9 +21,15 @@ with open(os.path.join(home, "calls.jsonl"), "a") as log:
     log.write(json.dumps({
         "args": args, "cwd": os.getcwd(),
         "env": {k: v for k, v in os.environ.items()
-                if k.startswith(("TF_", "STACK_", "RUN_", "CHECKPOINT", "RUNNER_", "BENTRA_"))},
+                if k.startswith(("TF_", "STACK_", "RUN_", "CHECKPOINT", "RUNNER_", "BENTRA_",
+                                 "ARM_", "AWS_", "GOOGLE_", "MY_"))},
         "files": {name: open(name).read() for name in
                   ("backend_override.tf.json", "bentra.auto.tfvars.json") if os.path.exists(name)},
+        "identity_files": {name: [open(os.environ[name]).read(),
+                                  oct(os.stat(os.environ[name]).st_mode & 0o777)]
+                           for name in ("ARM_OIDC_TOKEN_FILE_PATH", "AWS_WEB_IDENTITY_TOKEN_FILE",
+                                        "BENTRA_OIDC_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS")
+                           if name in os.environ},
         "tfvars_mode": oct(os.stat("bentra.auto.tfvars.json").st_mode & 0o777)
                        if os.path.exists("bentra.auto.tfvars.json") else None,
     }) + "\n")
@@ -115,6 +122,16 @@ class FakeApi:
         self.inventories = []
         self.refuse_download = None
         self.fail_inventory = False
+        self.token_calls = []   # (token path, audience)
+        self.token_ttl = 600.0
+        self.refuse_token = None
+
+    def identity_token(self, token_path, audience):
+        if self.refuse_token:
+            raise IacError(self.refuse_token)
+        self.token_calls.append((token_path, audience))
+        expires = datetime.now(timezone.utc) + timedelta(seconds=self.token_ttl)
+        return f"eyJ.fake-token-{len(self.token_calls)}.sig", expires.isoformat()
 
     def upload_plan(self, step_id, body, sha256, summary):
         plan_id = f"plan-{len(self.uploads) + 1}"

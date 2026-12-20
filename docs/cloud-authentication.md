@@ -2,22 +2,71 @@
 
 An infrastructure step runs OpenTofu or Terraform on your runner, and the engine's providers
 (and your own state backend, if the Stack uses one) need credentials for your cloud. There
-are two ways to give them:
+are three ways to give them, in order of preference:
 
-1. **Runner-native identity (recommended).** The runner pod or VM has a cloud identity of
-   its own. Nothing is stored: no client secret or access key exists in Bentra, in the
-   chart's values or on disk.
-2. **Stored credentials as variables (not recommended).** A client secret or access key is
+1. **A Bentra-issued token (recommended).** The Stack has an identity for the cloud in mode
+   `bentra`. Bentra is an OpenID Connect issuer: each run gets a short-lived token that says
+   "this Stack of this organization", and the cloud, which you told once to trust that
+   subject, exchanges it for its own short-lived credentials. Works from any runner (a
+   laptop, a VM, any cluster) and scopes the trust to one Stack. Nothing secret is stored
+   anywhere.
+2. **The runner's own identity.** The runner pod or VM has a cloud identity of its own (the
+   Stack's identity in mode `runner`, or none at all). Nothing is stored, but the identity
+   belongs to the whole runner pool.
+3. **Stored credentials as variables (not recommended).** A client secret or access key is
    kept in Bentra as secret variables and handed to the engine as environment variables.
 
-Secretless is the recommended path. Use stored credentials only where the runner can't have
-an identity (a laptop, a host outside the cloud).
+## Bentra-issued tokens
 
-A Bentra-issued OIDC token for workload identity federation, so that a run could
-authenticate to your cloud as "this Stack in this organization" from any runner, is planned
-and **not available yet**. This page will describe it when it ships.
+The cloud-side trust (Entra federated credential, IAM OIDC provider and role, workload
+identity pool) and the token's subject and claims are described in Bentra's
+`docs/STACK_IDENTITY.md`. Add the identity to the Stack in Bentra; the runner does the rest.
+Runner 0.26.0 and later.
 
-## Before you choose: the identity belongs to the pool
+For each identity in mode `bentra`, before a plan or apply step's engine starts, the runner
+fetches the run's token from Bentra, writes it to a file (mode 0600) in the job's private
+directory and sets these variables for the engine process only:
+
+| Cloud | Engine environment |
+|---|---|
+| `azure` | `ARM_USE_OIDC=true`, `ARM_OIDC_TOKEN_FILE_PATH=<token file>`, `ARM_CLIENT_ID`, `ARM_TENANT_ID`, `ARM_SUBSCRIPTION_ID` (when the identity has one), `ARM_USE_AZUREAD=true` (the `azurerm` state backend uses Entra ID for blob access, not storage keys). No client secret. |
+| `aws` | `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE=<token file>`, `AWS_ROLE_SESSION_NAME` (the identity's `session_name`, else `bentra-<first 8 characters of the run id>`), `AWS_REGION` (when the identity has one) |
+| `gcp` | `GOOGLE_APPLICATION_CREDENTIALS=<credential file>`: an `external_account` configuration (audience `//iam.googleapis.com/<workload_identity_provider>`, subject token type `urn:ietf:params:oauth:token-type:jwt`, token URL `https://sts.googleapis.com/v1/token`, the token file as `credential_source`, and `service_account_impersonation_url` when the identity names a service account) |
+| `oidc` | `BENTRA_OIDC_TOKEN_FILE=<token file>`, and the token itself under the identity's `env` name when it has one |
+
+Tokens live 10 minutes; the runner replaces the file with a fresh one at two thirds of
+each token's lifetime for as long as the step runs, and every engine command is a new
+process that reads the current file. Two limits to know:
+
+- A value exported as an environment variable (the `oidc` identity's `env`) can't change
+  in a running process: it is the token as it was when that command started.
+- The `azurerm` provider reads the token file once per engine command and does not read
+  it again when the Entra access token it got expires (about an hour). A single `plan` or
+  `apply` command that runs longer than that can fail to authenticate. Split very long
+  Stacks, or use the runner's own identity for them.
+
+The identity's variables take precedence over the same names from the run's variables or
+the Stack's env variables, and credentials the cloud's credential chain would prefer over
+the token are removed from the engine's environment (azure: `ARM_CLIENT_SECRET`,
+`ARM_CLIENT_CERTIFICATE*`, `ARM_OIDC_TOKEN`, `ARM_ACCESS_KEY`, `ARM_SAS_TOKEN`, `ARM_USE_MSI`,
+`ARM_USE_AKS_WORKLOAD_IDENTITY`; aws: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+`AWS_SESSION_TOKEN`, `AWS_PROFILE`; gcp: `GOOGLE_CREDENTIALS`, `GOOGLE_BACKEND_CREDENTIALS`,
+`GOOGLE_CLOUD_KEYFILE_JSON`, `GOOGLE_OAUTH_ACCESS_TOKEN`). The step log names what was
+replaced or removed.
+
+The token exchange goes from the runner to the cloud's sign-in endpoint over 443 (Entra
+ID, AWS STS, Google STS and IAM Credentials), which the chart's NetworkPolicy allows. If
+Bentra refuses the token (for example `audience_not_allowed`: the Stack has no `bentra`
+identity with that audience), the step fails before the engine runs and says which cloud
+and which error.
+
+## The runner's own identity
+
+Use it when the runner already runs on the cloud with an identity every run of its pool
+may use. Give the Stack an identity in mode `runner` (the step log then says that the
+runner's own identity is used), or none.
+
+### The identity belongs to the pool
 
 A runner-native identity is available to every process on that runner: every Infrastructure
 run, and every script step of any workflow routed to the pool. Bentra does not narrow it per

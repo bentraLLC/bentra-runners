@@ -14,7 +14,8 @@ runner writes there for a step (backend override, tfvars, plan file, .terraform)
 when the step ends. The engine's environment is the run's own (inputs and variables) plus the
 Stack's env variables, TF_VAR_* for HCL values, the http backend's TF_HTTP_* settings
 (backend.py says why they are not in a file), TF_IN_AUTOMATION=1, TF_INPUT=0 and a plugin
-cache that lasts for this job only.
+cache that lasts for this job only. Plan and apply steps also sign in through the Stack's
+identities (identity.py): token files kept fresh while the step runs, removed after it.
 
 ``has_changes`` is the text "true" or "false": conditions compare without converting types,
 and ``if: steps.plan.outputs.has_changes == 'true'`` is how an apply step asks.
@@ -29,7 +30,7 @@ from typing import Callable
 
 import masking
 
-from . import backend, inventory, plan_bundle, spec, variables
+from . import backend, identity, inventory, plan_bundle, spec, variables
 from .errors import IacError, StepTimeout
 from .process import INTERRUPT_GRACE_SECONDS, Engine
 
@@ -48,6 +49,7 @@ class InfrastructureSteps:
                  bentra_url: str, tls_verify: bool = True, outputs: dict | None = None,
                  scratch_root: str | None = None, grace: float = INTERRUPT_GRACE_SECONDS):
         self._stack = job.get("stack") if isinstance(job.get("stack"), dict) else {}
+        self._run_id = str(job.get("run_id") or "")
         self._run_dir = run_dir
         self._api = api
         self._engines = engines
@@ -125,10 +127,16 @@ class InfrastructureSteps:
             on_line("stderr", "Stack variables not exported to the engine (reserved names): "
                               + ", ".join(engine_variables.refused))
         uses_backend = step_spec.operation != spec.VALIDATE
+        identities = identity.read(self._stack) if uses_backend else ()
         binary = self._engine_binary(lambda message: on_line("stdout", message))
-        engine = Engine(binary, directory, self._engine_env(engine_variables, uses_backend),
-                        deadline, on_line, self._scratch_dir(), grace=self._grace)
+        env = self._engine_env(engine_variables, uses_backend)
+        sign_in = identity.CloudSignIn(identities, self._api.identity_token,
+                                       self._scratch_dir(), run_id=self._run_id,
+                                       on_line=on_line)
         try:
+            env = sign_in.apply(env)
+            engine = Engine(binary, directory, env, deadline, on_line, self._scratch_dir(),
+                            grace=self._grace)
             if uses_backend:
                 backend.write_override(directory, self._stack.get("backend"),
                                        self._tls_verify)
@@ -142,6 +150,7 @@ class InfrastructureSteps:
             raise IacError(f"The runner could not prepare the Terraform root: "
                            f"{exc.strerror or type(exc).__name__}.") from exc
         finally:
+            sign_in.stop()
             self._clean(directory)
 
     # -- operations ------------------------------------------------------------------

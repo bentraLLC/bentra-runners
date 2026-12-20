@@ -5,6 +5,7 @@ X-Attempt-Token like every other job call (the runner's session carries it):
     POST runs/<job>/stack/plans/<id>/changes/        the plan's changed resources
     GET  runs/<job>/stack/plans/<id>/                download a plan for apply (gated)
     POST runs/<job>/stack/inventory/                 resources and outputs after apply
+    GET  <token_path>?audience=<aud>                 the run's identity token (identity.py)
 
 The engine's own state calls are not here: the engine makes them with the state password.
 Bentra's errors are ``{"error": "<code>", "message": ...}``; a step's failure message carries
@@ -44,7 +45,8 @@ def error_code(response) -> str:
 
 class StackApi:
     def __init__(self, api_url: str, session: requests.Session, job_id: str):
-        self._base = f"{api_url.rstrip('/')}/api/v1/runner/runs/{job_id}/stack"
+        self._api_url = api_url.rstrip('/')
+        self._base = f"{self._api_url}/api/v1/runner/runs/{job_id}/stack"
         self._session = session
 
     def _send(self, what: str, call):
@@ -61,6 +63,24 @@ class StackApi:
             return IacError(f"{what}: Bentra no longer counts this attempt as running "
                             "(it was cancelled, timed out or replaced).")
         return IacError(f"{what}: Bentra answered HTTP {response.status_code}{detail}.")
+
+    def identity_token(self, token_path: str, audience: str) -> tuple[str, str]:
+        """(token, expires_at) for one of the Stack's Bentra-issued identities.
+        ``token_path`` is a path on the Bentra URL (identity.read checks it)."""
+        what = "Fetching the identity token"
+        response = self._send(what, lambda: self._session.get(
+            f"{self._api_url}{token_path}", params={"audience": audience},
+            timeout=CALL_TIMEOUT))
+        if response.status_code != 200:
+            raise self._refused(what, response)
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        token = body.get("token") if isinstance(body, dict) else None
+        if not isinstance(token, str) or not token:
+            raise IacError(f"{what}: Bentra's answer has no token.")
+        return token, str(body.get("expires_at") or "")
 
     def upload_plan(self, step_id: str, body: bytes, sha256: str, summary: str) -> str:
         """Returns the plan's id."""

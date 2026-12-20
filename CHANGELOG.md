@@ -33,6 +33,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   credentials. Saved plans are uploaded with a summary that holds no values, and for a Stack
   on your own backend encrypted first with `RUNNER_PLAN_KEY`. The Stack's resources and
   outputs are reported after every apply.
+- **Secretless cloud sign-in.** For each of the Stack's identities in mode `bentra`, plan and
+  apply steps fetch the run's Bentra-issued OIDC token, keep it in a 0600 file refreshed at
+  two thirds of its lifetime while the engine runs, and set the cloud's variables for the
+  engine only (azure `ARM_USE_OIDC` / `ARM_OIDC_TOKEN_FILE_PATH`, aws
+  `AWS_WEB_IDENTITY_TOKEN_FILE` / `AWS_ROLE_ARN`, gcp an `external_account` file in
+  `GOOGLE_APPLICATION_CREDENTIALS`, oidc `BENTRA_OIDC_TOKEN_FILE`). Mode `runner` leaves the
+  platform's own identity. [docs/cloud-authentication.md](docs/cloud-authentication.md)
 - **Stack variables** from the secrets call: Terraform variables in `bentra.auto.tfvars.json`
   (0600), HCL values as `TF_VAR_*`, environment variables for the engine only.
 - An engine that reaches its time limit gets SIGINT and 120 seconds before SIGKILL, so it

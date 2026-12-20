@@ -151,15 +151,48 @@ for now.
   pointing at a directory that lasts for this job only (providers are not shared between
   jobs).
 - The `TF_HTTP_*` settings above for Bentra-managed state.
+- In plan and apply steps, the sign-in for each of the Stack's identities (below).
 - Never the runner token, the job's attempt token or `RUNNER_PLAN_KEY`.
 
 Engine output streams to the step's log as it is printed. Secret values (variables marked
-secret, the state password) are masked in everything the runner sends; the engine masks
+secret, the state password, identity tokens) are masked in everything the runner sends; the engine masks
 values it knows are sensitive itself. `show -json` and `state pull` output holds values and
 is parsed in memory, never logged.
 
 When the step ends, what the runner wrote is removed: the override file, the tfvars file,
-`plan.tfplan` and `.terraform`.
+`plan.tfplan`, `.terraform`, and the identity token and credential files.
+
+## Cloud sign-in: the Stack's identities
+
+The job lists the Stack's identities (`stack.identities`, at most one per cloud: `azure`,
+`aws`, `gcp`, `oidc`). For plan and apply steps (validate signs in to nothing):
+
+- **mode `bentra`.** Before the engine starts, the runner fetches the run's token from
+  Bentra (`GET <token_path>?audience=<audience>` with the attempt token), writes it to a
+  file (mode 0600) in the job's private directory and sets the cloud's variables for the
+  engine process only, never for script steps and never in the runner's own environment
+  ([Cloud authentication](cloud-authentication.md) lists them per cloud). If Bentra refuses
+  the first token, the step fails before the engine runs, naming the cloud and Bentra's
+  error code (`audience_not_allowed`, `not_running`, `identity_unavailable` ...).
+- **mode `runner`.** Nothing is fetched; the step log says the runner's own identity is
+  used and the engine finds it the way the provider does.
+
+Tokens live 10 minutes. While the step runs, a background thread fetches a new token at two
+thirds of the current one's lifetime and replaces the file atomically (a reader sees the
+old token or the new one). A failed refresh is written to the step log, without the token,
+and tried again every 15 seconds. Each engine command (`init`, `plan`, `show`, `apply` ...)
+is a new process and reads the current file. Refreshing stops and the files are removed
+when the step ends.
+
+An identity's variables take precedence: when the run's variables or the Stack's env
+variables set the same names, the identity's values are used, and credentials that the
+cloud's own credential chain would prefer over the token (`ARM_CLIENT_SECRET`,
+`AWS_ACCESS_KEY_ID`, `GOOGLE_CREDENTIALS` and similar) are removed from the engine's
+environment. The step log names what was replaced or removed, never values.
+
+Every token is masked in the step log and in what the runner reports, and is sent nowhere
+but the cloud's sign-in. Wire contract: "Stack identity" in Bentra's
+`docs/RUNNER_PROTOCOL.md`.
 
 ## Time limits and stopping
 
