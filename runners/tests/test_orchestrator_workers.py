@@ -320,3 +320,41 @@ def test_engine_mirror_settings_reach_the_worker_but_never_the_plan_key(orch, mo
     assert environment["RUNNER_IAC_MIRROR_OPENTOFU"] == "https://mirror.internal/tofu"
     assert "RUNNER_IAC_MIRROR_TERRAFORM" not in environment
     assert "RUNNER_PLAN_KEY" not in environment
+
+
+PLAN_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="  # base64 of 32 bytes
+
+
+def archive_members(container):
+    (_path, data), = container.archives
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        return {m.name: (m.mode, m.uid, tar.extractfile(m).read().decode())
+                for m in tar.getmembers()}
+
+
+def test_the_plan_key_is_copied_in_as_a_file_never_the_environment(orch, monkeypatch):
+    monkeypatch.setenv("RUNNER_PLAN_KEY", PLAN_KEY)
+    container = spawn(orch)
+    members = archive_members(container)
+    assert members["plan.key"] == (0o400, 1000, PLAN_KEY)
+    environment = container.options["environment"]
+    assert environment["RUNNER_PLAN_KEY_FILE"] == "/handoff/plan.key"
+    configuration = json.dumps({k: v for k, v in container.options.items() if k != "mounts"})
+    assert PLAN_KEY not in configuration
+
+
+def test_a_plan_key_file_on_the_orchestrator_is_read(orch, monkeypatch, tmp_path):
+    key_file = tmp_path / "plan.key"
+    key_file.write_text(PLAN_KEY + "\n")
+    monkeypatch.delenv("RUNNER_PLAN_KEY", raising=False)
+    monkeypatch.setenv("RUNNER_PLAN_KEY_FILE", str(key_file))
+    container = spawn(orch)
+    assert archive_members(container)["plan.key"][2] == PLAN_KEY
+
+
+def test_without_a_plan_key_no_key_file_is_sent(orch, monkeypatch):
+    monkeypatch.delenv("RUNNER_PLAN_KEY", raising=False)
+    monkeypatch.delenv("RUNNER_PLAN_KEY_FILE", raising=False)
+    container = spawn(orch)
+    assert set(archive_members(container)) == {"job.json"}
+    assert "RUNNER_PLAN_KEY_FILE" not in container.options["environment"]

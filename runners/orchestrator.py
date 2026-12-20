@@ -86,10 +86,13 @@ WORKER_UID = 1000
 WORKER_HOME = "/home/appuser"
 WORKER_WORKSPACE = "/workspace"
 # Settings of infrastructure steps (runners/iac/engines.py) a worker container inherits from
-# the orchestrator. Not RUNNER_PLAN_KEY: `docker inspect` shows a container's environment.
+# the orchestrator. Not RUNNER_PLAN_KEY: `docker inspect` shows a container's environment, so
+# the key goes in as a file next to the job (PLAN_KEY_FILE_NAME), read and deleted by the
+# worker before any step runs.
 IAC_PASSTHROUGH_ENV = ("RUNNER_IAC_MIRROR_OPENTOFU", "RUNNER_IAC_MIRROR_TERRAFORM")
 JOB_DIR = "/handoff"
 JOB_FILE_NAME = "job.json"
+PLAN_KEY_FILE_NAME = "plan.key"
 MANAGED_LABEL = "bentra.managed"
 RUNNER_LABEL = "bentra.runner_name"
 # Worker exit codes after which the worker itself has told Bentra how the job ended.
@@ -360,6 +363,8 @@ class Orchestrator:
         # Where infrastructure steps download engines from, when the operator set a mirror.
         environment.update({name: os.environ[name] for name in IAC_PASSTHROUGH_ENV
                             if os.environ.get(name)})
+        if _plan_key():
+            environment["RUNNER_PLAN_KEY_FILE"] = f"{JOB_DIR}/{PLAN_KEY_FILE_NAME}"
         return {
             "image": BENTRA_RUNNER_IMAGE,
             "name": container_name,
@@ -400,7 +405,7 @@ class Orchestrator:
         try:
             container = self._docker.containers.create(
                 **self._container_options(container_name, job_id))
-            container.put_archive(JOB_DIR, _job_archive(job))
+            container.put_archive(JOB_DIR, _job_archive(job, _plan_key()))
             container.start()
         except Exception as e:  # docker errors, a refused archive: the job can't run here
             if isinstance(e, docker.errors.ImageNotFound):
@@ -602,17 +607,35 @@ class Orchestrator:
             pass
 
 
-def _job_archive(job: dict) -> bytes:
-    """A tar holding the job as one file only the worker's user can read."""
-    data = json.dumps(job).encode()
-    info = tarfile.TarInfo(JOB_FILE_NAME)
-    info.size = len(data)
-    info.mode = 0o400
-    info.uid = info.gid = WORKER_UID
-    info.mtime = int(time.time())
+def _plan_key() -> str:
+    """The pool's plan key (RUNNER_PLAN_KEY, or the file RUNNER_PLAN_KEY_FILE names), or ""."""
+    key = os.environ.get("RUNNER_PLAN_KEY", "").strip()
+    path = os.environ.get("RUNNER_PLAN_KEY_FILE", "")
+    if key or not path:
+        return key
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError as e:
+        logger.error(f"RUNNER_PLAN_KEY_FILE could not be read: {e}")
+        return ""
+
+
+def _job_archive(job: dict, plan_key: str = "") -> bytes:
+    """A tar holding the job, and the plan key when the pool has one, as files only the
+    worker's user can read."""
+    files = {JOB_FILE_NAME: json.dumps(job).encode()}
+    if plan_key:
+        files[PLAN_KEY_FILE_NAME] = plan_key.encode()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
-        tar.addfile(info, io.BytesIO(data))
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o400
+            info.uid = info.gid = WORKER_UID
+            info.mtime = int(time.time())
+            tar.addfile(info, io.BytesIO(data))
     return buffer.getvalue()
 
 

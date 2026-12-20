@@ -135,9 +135,14 @@ key a plan step for such a Stack fails before the engine starts. A plan encrypte
 another key fails to decrypt at apply; run a new plan after changing the key.
 
 The runner removes `RUNNER_PLAN_KEY` from the environment of every step and of the engine.
-The Docker orchestrator does not pass it to worker containers (a container's environment is
-readable with `docker inspect`), so Stacks on your own backend need Kubernetes or VM runners
-for now.
+`RUNNER_PLAN_KEY_FILE` names a file holding the key instead (a mounted secret, for
+example); the runner reads it at start and never deletes your file.
+
+The Docker orchestrator takes the key from its own `RUNNER_PLAN_KEY` or
+`RUNNER_PLAN_KEY_FILE` and copies it into each worker container as a file only the worker's
+user can read, next to the job file (`/handoff/plan.key`), never in the container's
+environment (`docker inspect` shows that). The worker reads it into its own process and
+deletes the file before any step runs.
 
 ## What the engine process gets
 
@@ -228,7 +233,8 @@ docker run --rm --env-file runner.env \
 runs. Cloud credentials for a test Stack are best set as the Stack's environment variables
 in Bentra; for a quick local test you can also add the provider's variables to `runner.env`
 (the engine inherits the runner's environment), which is not something to do on a shared
-pool. Add `RUNNER_PLAN_KEY=<base64 key>` to the file to test a Stack on your own backend.
+pool. Add `RUNNER_PLAN_KEY=<base64 key>` to the file to test a Stack on your own backend;
+with the Docker orchestrator set it on the orchestrator, which hands it to each worker.
 
 To run the code from a checkout instead: `cd runners && python worker.py --continuous` with
 the same variables exported. Without gpg installed the engine's signature check is skipped

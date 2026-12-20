@@ -45,7 +45,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An engine that reaches its time limit gets SIGINT and 120 seconds before SIGKILL, so it
   can write its state. `timeout_minutes` (1 to 360) per infrastructure step.
 - Chart: `infrastructure.mirror.opentofu` / `.terraform` and `infrastructure.planKeySecret`.
-  The Docker orchestrator passes the mirror settings to its workers.
+  The Docker orchestrator passes the mirror settings to its workers, and the plan key as a
+  read-once file (`/handoff/plan.key`, never the container's environment).
+- `RUNNER_PLAN_KEY_FILE`: the plan key from a file (a mounted secret).
 - [docs/cloud-authentication.md](docs/cloud-authentication.md): how Infrastructure runs
   authenticate to Azure, AWS and Google Cloud. Runner-native identity is the recommended way.
 

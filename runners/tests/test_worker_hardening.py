@@ -625,3 +625,40 @@ def test_sigterm_during_a_job_lets_it_finish_and_report(tmp_path):
     assert "finished" in received["lines"]
     assert not job_file.exists()
     assert "att_sig_0123" not in err
+
+
+def test_a_plan_key_file_is_read_into_the_runner_then_deleted(tmp_path, monkeypatch):
+    key_file = tmp_path / "plan.key"
+    key_file.write_text("a2V5\n")
+    monkeypatch.setenv("RUNNER_PLAN_KEY_FILE", str(key_file))
+    monkeypatch.setenv("BENTRA_PREFETCHED_JOB_FILE", str(tmp_path / "job.json"))
+    monkeypatch.delenv("RUNNER_PLAN_KEY", raising=False)
+    worker._load_plan_key_file()
+    assert os.environ["RUNNER_PLAN_KEY"] == "a2V5"
+    assert not key_file.exists()
+    assert not {"RUNNER_PLAN_KEY", "RUNNER_PLAN_KEY_FILE"} & set(worker.child_env_base())
+
+
+def test_a_plan_key_in_the_environment_wins_and_the_file_is_still_deleted(tmp_path,
+                                                                         monkeypatch):
+    key_file = tmp_path / "plan.key"
+    key_file.write_text("ZmlsZQ==")
+    monkeypatch.setenv("RUNNER_PLAN_KEY_FILE", str(key_file))
+    monkeypatch.setenv("BENTRA_PREFETCHED_JOB_FILE", str(tmp_path / "job.json"))
+    monkeypatch.setenv("RUNNER_PLAN_KEY", "ZW52")
+    worker._load_plan_key_file()
+    assert os.environ["RUNNER_PLAN_KEY"] == "ZW52"
+    assert not key_file.exists()
+
+
+def test_an_operators_own_plan_key_file_is_read_but_never_deleted(tmp_path, monkeypatch):
+    secret_dir = tmp_path / "secret"
+    secret_dir.mkdir()
+    key_file = secret_dir / "plan.key"
+    key_file.write_text("b3du")
+    monkeypatch.setenv("RUNNER_PLAN_KEY_FILE", str(key_file))
+    monkeypatch.delenv("BENTRA_PREFETCHED_JOB_FILE", raising=False)
+    monkeypatch.delenv("RUNNER_PLAN_KEY", raising=False)
+    worker._load_plan_key_file()
+    assert os.environ["RUNNER_PLAN_KEY"] == "b3du"
+    assert key_file.exists()

@@ -122,8 +122,9 @@ POLL_RETRY_MAX_SECONDS = 60
 # Runner credentials that must never be visible to user-authored steps.
 # RUNNER_PLAN_KEY encrypts saved plans (iac/plan_bundle.py): the runner reads it, no step
 # or engine process inherits it.
+PLAN_KEY_FILE_ENV = "RUNNER_PLAN_KEY_FILE"
 _STEP_ENV_DENYLIST = {"BENTRA_RUNNER_TOKEN", "BENTRA_PREFETCHED_JOB",
-                      "BENTRA_PREFETCHED_JOB_FILE", PLAN_KEY_ENV}
+                      "BENTRA_PREFETCHED_JOB_FILE", PLAN_KEY_ENV, PLAN_KEY_FILE_ENV}
 _STEP_ENV_DENY_PREFIXES = ("OPENBAO_", "BAO_", "VAULT_")
 
 
@@ -2124,6 +2125,27 @@ def _prefetched_job_text() -> str:
     return text
 
 
+def _load_plan_key_file() -> None:
+    """RUNNER_PLAN_KEY from the file RUNNER_PLAN_KEY_FILE names (how a Docker orchestrator
+    hands it over: never the container's environment), unless the key is already set. A file
+    the orchestrator copied in next to the job file is deleted once read, so no step can read
+    it; an operator's own key file (a mounted secret) is left alone."""
+    path = os.environ.get(PLAN_KEY_FILE_ENV, "")
+    if not path:
+        return
+    with open(path, encoding="utf-8") as handle:
+        key = handle.read().strip()
+    if not os.environ.get(PLAN_KEY_ENV) and key:
+        os.environ[PLAN_KEY_ENV] = key
+    job_file = os.environ.get("BENTRA_PREFETCHED_JOB_FILE", "")
+    if not job_file or os.path.dirname(path) != os.path.dirname(job_file):
+        return
+    try:
+        os.unlink(path)
+    except OSError as e:
+        logger.warning(f"The plan key file could not be deleted: {e}")
+
+
 def _print_banner(version: str, mode: str) -> None:
     G = "\033[92m"   # bright green  — BENTRA letters
     C = "\033[96m"   # bright cyan   — bento box border
@@ -2182,8 +2204,9 @@ def main():
 
     try:
         _prefetched_raw = _prefetched_job_text()
+        _load_plan_key_file()
     except OSError as e:
-        logger.error(f"The job file could not be read: {e}")
+        logger.error(f"The job or plan key file could not be read: {e}")
         sys.exit(EXIT_INFRASTRUCTURE)
     if _prefetched_raw:
         if not BENTRA_API_URL:
