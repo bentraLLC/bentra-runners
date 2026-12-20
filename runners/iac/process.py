@@ -60,7 +60,7 @@ def pump(pipe, emit: Callable[[str], None]) -> None:
                 continue
         try:
             emit(text.rstrip("\n"))
-        except Exception:  # nosec B110: a log line that can't be sent never stops the engine
+        except Exception:  # a log line that can't be sent never stops the engine
             pass
     pipe.close()
 
@@ -77,7 +77,7 @@ def run(argv: list, cwd: str, env: dict, timeout: float, on_line: Callable[[str,
     to ``on_line("stdout", line)``; stderr always to ``on_line("stderr", line)``."""
     sink = open(capture_to, "wb") if capture_to else None
     try:
-        process = subprocess.Popen(  # nosec B603: argv is built by the runner, no shell
+        process = subprocess.Popen(  # argv is built by the runner; no shell
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=sink or subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)

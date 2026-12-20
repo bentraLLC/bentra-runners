@@ -138,35 +138,39 @@ def _stack_problem(stack) -> str:
     return engines.version_problem(stack.get("engine"), stack.get("engine_version"))
 
 
+def _step_problem(step: dict, plans: list) -> str:
+    """What is wrong with one infrastructure step, given the plan steps before it."""
+    other = next((key for key in OTHER_KINDS if key in step), None)
+    if other:
+        return f"a step has either infrastructure or {other}, not both"
+    try:
+        spec = read(step[STEP_KEY])
+    except ValueError as exc:
+        return str(exc)
+    problem = _timeout_problem(step)
+    if problem:
+        return problem
+    if spec.operation == PLAN:
+        plans.append(step.get("id"))
+    elif spec.operation == APPLY:
+        if not plans:
+            return "apply needs an earlier plan step to apply"
+        if spec.plan is not None and spec.plan not in plans:
+            return f"plan: '{spec.plan}' is not an earlier plan step"
+    return ""
+
+
 def validate_steps(steps, stack) -> str:
     """"" when every infrastructure step is well formed and the job carries a Stack this
     runner can run, else the problem."""
-    plans = []
-    checked_stack = False
+    plans: list = []
+    stack_problem = None  # checked once, at the first infrastructure step
     for number, step in enumerate(steps, start=1):
         if not is_infrastructure_step(step):
             continue
-        where = f"step {number} ({step.get('name') or 'unnamed'})"
-        if not checked_stack:
-            problem = _stack_problem(stack)
-            if problem:
-                return f"{where}: {problem}"
-            checked_stack = True
-        other = next((key for key in OTHER_KINDS if key in step), None)
-        if other:
-            return f"{where}: a step has either infrastructure or {other}, not both"
-        try:
-            spec = read(step[STEP_KEY])
-        except ValueError as exc:
-            return f"{where}: {exc}"
-        problem = _timeout_problem(step)
+        if stack_problem is None:
+            stack_problem = _stack_problem(stack)
+        problem = stack_problem or _step_problem(step, plans)
         if problem:
-            return f"{where}: {problem}"
-        if spec.operation == PLAN:
-            plans.append(step.get("id"))
-        elif spec.operation == APPLY:
-            if not plans:
-                return f"{where}: apply needs an earlier plan step to apply"
-            if spec.plan is not None and spec.plan not in plans:
-                return f"{where}: plan: '{spec.plan}' is not an earlier plan step"
+            return f"step {number} ({step.get('name') or 'unnamed'}): {problem}"
     return ""

@@ -10,42 +10,37 @@ from iac_fakes import http_stack
 URL = "https://bentra.example.com"
 
 
-def test_http_addresses_become_absolute_on_the_bentra_url():
-    document = backend.override_document(http_stack()["backend"], URL + "/")
-    assert document == {"terraform": {"backend": {"http": {
-        "address": f"{URL}/api/v1/runner/runs/job-1/stack/state/",
-        "lock_address": f"{URL}/api/v1/runner/runs/job-1/stack/state/lock/",
-        "unlock_address": f"{URL}/api/v1/runner/runs/job-1/stack/state/lock/",
-        "lock_method": "POST", "unlock_method": "DELETE", "retry_max": 4,
-    }}}}
-
-
-def test_credentials_are_never_in_the_file_only_in_the_environment(tmp_path):
+def test_http_settings_reach_the_engine_through_the_environment_only(tmp_path):
     stack = http_stack()
-    path = backend.write_override(tmp_path, stack["backend"], URL)
-    text = path.read_text()
-    assert "state-password-abc" not in text and "username" not in text
+    path = backend.write_override(tmp_path, stack["backend"])
+    # An empty block: a saved plan records it, and must not pin one attempt's state URL.
+    assert json.loads(path.read_text()) == {"terraform": {"backend": {"http": {}}}}
     assert path.name == "backend_override.tf.json" and path.stat().st_mode & 0o777 == 0o600
-    assert backend.credentials_env(stack["backend"]) == {
-        "TF_HTTP_USERNAME": "job-1", "TF_HTTP_PASSWORD": "state-password-abc"}
+    assert backend.engine_env(stack["backend"], URL + "/") == {
+        "TF_HTTP_ADDRESS": f"{URL}/api/v1/runner/runs/job-1/stack/state/",
+        "TF_HTTP_LOCK_ADDRESS": f"{URL}/api/v1/runner/runs/job-1/stack/state/lock/",
+        "TF_HTTP_UNLOCK_ADDRESS": f"{URL}/api/v1/runner/runs/job-1/stack/state/lock/",
+        "TF_HTTP_LOCK_METHOD": "POST", "TF_HTTP_UNLOCK_METHOD": "DELETE",
+        "TF_HTTP_RETRY_MAX": "4", "TF_HTTP_USERNAME": "job-1",
+        "TF_HTTP_PASSWORD": "state-password-abc"}
 
 
 def test_a_full_url_is_kept_and_tls_off_is_passed_on():
     stack = http_stack()
     stack["backend"]["address"] = "http://localhost:8000/state/"
-    config = backend.override_document(stack["backend"], URL, tls_verify=False)["terraform"][
-        "backend"]["http"]
-    assert config["address"] == "http://localhost:8000/state/"
-    assert config["skip_cert_verification"] is True
+    assert backend.engine_env(stack["backend"], URL)["TF_HTTP_ADDRESS"] == (
+        "http://localhost:8000/state/")
+    assert backend.override_document(stack["backend"], tls_verify=False) == {
+        "terraform": {"backend": {"http": {"skip_cert_verification": True}}}}
 
 
 @pytest.mark.parametrize("kind", ["azurerm", "s3", "gcs"])
 def test_a_customer_backend_is_written_verbatim_with_no_credentials(kind, tmp_path):
     config = {"bucket": "example-state", "key": "stacks/dev.tfstate", "use_oidc": True}
     block = {"type": kind, "config": config}
-    path = backend.write_override(tmp_path, block, URL)
+    path = backend.write_override(tmp_path, block)
     assert json.loads(path.read_text()) == {"terraform": {"backend": {kind: config}}}
-    assert backend.credentials_env(block) == {}
+    assert backend.engine_env(block, URL) == {}
     assert backend.is_bentra_managed({"backend": block}) is False
 
 
@@ -53,21 +48,21 @@ def test_a_customer_backend_is_written_verbatim_with_no_credentials(kind, tmp_pa
     (None, "no state backend"),
     ({"type": "consul", "config": {}}, "does not support the 'consul'"),
     ({"type": "s3"}, "has no config"),
-    ({"type": "http", "address": "/a/", "lock_address": "/l/"}, "no unlock_address"),
 ])
 def test_a_backend_the_runner_cannot_use_is_refused(block, message):
     with pytest.raises(IacError, match=message):
-        backend.override_document(block, URL)
+        backend.override_document(block)
 
 
-def test_http_without_credentials_is_refused():
-    block = {**http_stack()["backend"], "password": ""}
+def test_http_without_an_address_or_credentials_is_refused():
+    with pytest.raises(IacError, match="no unlock_address"):
+        backend.engine_env({"type": "http", "address": "/a/", "lock_address": "/l/"}, URL)
     with pytest.raises(IacError, match="no credentials"):
-        backend.credentials_env(block)
+        backend.engine_env({**http_stack()["backend"], "password": ""}, URL)
 
 
 def test_remove_override_is_quiet_when_there_is_none(tmp_path):
-    backend.write_override(tmp_path, http_stack()["backend"], URL)
+    backend.write_override(tmp_path, http_stack()["backend"])
     backend.remove_override(tmp_path)
     backend.remove_override(tmp_path)
     assert list(tmp_path.iterdir()) == []

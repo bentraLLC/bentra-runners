@@ -12,8 +12,9 @@
 The engine runs in the workflow's working directory joined with ``stack.directory``. What the
 runner writes there for a step (backend override, tfvars, plan file, .terraform) is removed
 when the step ends. The engine's environment is the run's own (inputs and variables) plus the
-Stack's env variables, TF_VAR_* for HCL values, the http backend's credentials,
-TF_IN_AUTOMATION=1, TF_INPUT=0 and a plugin cache that lasts for this job only.
+Stack's env variables, TF_VAR_* for HCL values, the http backend's TF_HTTP_* settings
+(backend.py says why they are not in a file), TF_IN_AUTOMATION=1, TF_INPUT=0 and a plugin
+cache that lasts for this job only.
 
 ``has_changes`` is the text "true" or "false": conditions compare without converting types,
 and ``if: steps.plan.outputs.has_changes == 'true'`` is how an apply step asks.
@@ -130,7 +131,7 @@ class InfrastructureSteps:
         try:
             if uses_backend:
                 backend.write_override(directory, self._stack.get("backend"),
-                                       self._bentra_url, self._tls_verify)
+                                       self._tls_verify)
             variables.write_tfvars(directory, engine_variables.tfvars)
             if step_spec.operation == spec.VALIDATE:
                 return self._validate(engine)
@@ -265,9 +266,9 @@ class InfrastructureSteps:
         env.update({"TF_IN_AUTOMATION": "1", "TF_INPUT": "0",
                     "TF_PLUGIN_CACHE_DIR": str(plugins), "CHECKPOINT_DISABLE": "1"})
         if uses_backend:
-            credentials = backend.credentials_env(self._stack.get("backend"))
-            masking.add_active(credentials.get(name) for name in ("TF_HTTP_PASSWORD",))
-            env.update(credentials)
+            state_env = backend.engine_env(self._stack.get("backend"), self._bentra_url)
+            masking.add_active([state_env.get(backend.PASSWORD_ENV)])
+            env.update(state_env)
         return env
 
     @staticmethod

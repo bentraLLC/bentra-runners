@@ -160,7 +160,8 @@ class Summary:
 def _entries(plan: dict, key: str) -> list:
     """Resource entries of the plan JSON that change something."""
     return [entry for entry in plan.get(key) or []
-            if isinstance(entry, dict) and _actions(entry) and _actions(entry) not in _QUIET_ACTIONS]
+            if isinstance(entry, dict) and _actions(entry)
+            and _actions(entry) not in _QUIET_ACTIONS]
 
 
 def _actions(entry: dict) -> list:

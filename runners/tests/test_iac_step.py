@@ -131,9 +131,12 @@ def test_the_engine_environment_and_files(harness):
     assert (env["TF_HTTP_USERNAME"], env["TF_HTTP_PASSWORD"]) == ("job-1", "state-password-abc")
     assert env["TF_VAR_zones"] == '["1"]' and env["STACK_TOKEN"] == "env-secret-7"
     assert env["RUN_VARIABLE"] == "from-the-run"
-    override = json.loads(plan["files"]["backend_override.tf.json"])["terraform"]["backend"]["http"]
-    assert override["address"] == f"{URL}/api/v1/runner/runs/job-1/stack/state/"
-    assert "state-password-abc" not in plan["files"]["backend_override.tf.json"]
+    assert env["TF_HTTP_ADDRESS"] == f"{URL}/api/v1/runner/runs/job-1/stack/state/"
+    assert env["TF_HTTP_LOCK_ADDRESS"] == env["TF_HTTP_UNLOCK_ADDRESS"] == (
+        f"{URL}/api/v1/runner/runs/job-1/stack/state/lock/")
+    assert (env["TF_HTTP_LOCK_METHOD"], env["TF_HTTP_UNLOCK_METHOD"]) == ("POST", "DELETE")
+    assert json.loads(plan["files"]["backend_override.tf.json"]) == {
+        "terraform": {"backend": {"http": {}}}}
     assert json.loads(plan["files"]["bentra.auto.tfvars.json"]) == {
         "location": "westeurope", "db_password": "tfvar-secret-9"}
     assert plan["tfvars_mode"] == "0o600"
@@ -207,7 +210,8 @@ def test_runner_encryption_uploads_ciphertext_and_apply_decrypts_it(tmp_path, mo
     plan_call = h.engine.calls()[1]
     assert json.loads(plan_call["files"]["backend_override.tf.json"]) == {
         "terraform": {"backend": {"s3": block["config"]}}}
-    assert "TF_HTTP_PASSWORD" not in plan_call["env"] and "RUNNER_PLAN_KEY" not in plan_call["env"]
+    assert not [name for name in plan_call["env"] if name.startswith("TF_HTTP_")]
+    assert "RUNNER_PLAN_KEY" not in plan_call["env"]
 
     assert h.run(1)["status"] == "success"
     assert (h.engine.home / "applied").read_text().startswith("PLAN:plan")
