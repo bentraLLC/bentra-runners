@@ -188,6 +188,21 @@ class ChildRunResumeTests(ProcessJobHarness):
         self.assertEqual(posted["paused"]["kind"], "child_run")
         self.assertEqual(posted["paused"]["step_index"], 2)
 
+    def test_a_resume_without_kind_is_an_approval_resume(self):
+        """Bentra's approval resume carries no kind: the runner continues at the approved step
+        and triggers the later child for real, never completing it from a child it doesn't
+        have. (A trigger step can't itself have approval:, refused at plan time.)"""
+        self.workflow = {"steps": [{"name": "Apply", "approval": True, "run": "a"}, _trigger()]}
+        job = _build_job(top_level_extra={"resume": {
+            "step_index": 1, "approved_by": "Dana", "steps": []}})
+        posted = self.run_job(job)
+        self.assertEqual(posted["status"], "success")
+        self.assertEqual([c.args[0] for c in self.executor.execute_step.call_args_list], ["Apply"])
+        self.trigger.assert_called_once()
+        self.assertEqual(self.trigger.call_args.args[1]["step_index"], 2)
+        step = next(s for s in posted["steps"] if s.get("index") == 2)
+        self.assertEqual(step["outputs"]["status"], "queued")
+
     def test_a_hard_failure_before_the_pause_still_stops_the_normal_path(self):
         self.workflow = {"steps": [{"id": "init", "name": "Init", "run": "x"},
                                    {**_trigger(wait=True), "if": "failure()"},
