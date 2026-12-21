@@ -34,6 +34,32 @@ The runner does not try to stop a step from doing things; it controls what the s
 A step can always read **its own job's** secrets, inputs and attempt token: they are what the
 job is for. Give a workflow only the variables it needs.
 
+### Triggering other workflows
+
+A `trigger_workflow` step asks Bentra to start another workflow with the job's attempt token.
+Since any step of the job can read that token and call the same endpoint, the runner's
+checks are not what protects the target: Bentra decides, for every request, against the
+**published workflow version the run is pinned to** (the target must be declared there by a
+`trigger_workflow` step at that position) and the workflow's **allow-list of targets**, and
+enforces auto-approval permission, depth, cycle and per-run fan-out limits, and input *names*
+(only those the declared step lists). Bentra does not check input *values* or whether the run
+has reached the step (or its `if:` was true): step code holding the attempt token can call a
+declared trigger early, with other values, within the same target, grant and names. The
+runner adds one rule of its own, which therefore only binds steps that go through it: secret
+variables, the GitHub credential variables and password answers are never passed to a child
+workflow (an input that reads one, or contains a masked secret value, fails the step). A
+child gets its own variables, never the parent's.
+
+### GitHub credentials in variables
+
+A `github_workflow_dispatch` step uses `GITHUB_TOKEN` or the `GITHUB_APP_*` variables when the
+run has them, else the workflow's connector, never one after the other. The token, every line
+of the App's private key and the installation tokens minted from it are masked even when the
+variables are not marked secret; App tokens are limited to the one repository with Actions:
+write. Like every variable, these are readable by every step of the job. `GITHUB_API_URL`
+(GitHub Enterprise Server) is honoured only for hosts the runner's operator lists in
+`BENTRA_GITHUB_API_HOSTS`, so a run variable can't send the token or App JWT to another host.
+
 ## Deployment modes
 
 | Mode | Token isolation | Job isolation | Use for |
@@ -54,7 +80,7 @@ job is for. Give a workflow only the variables it needs.
   for (`BASH_ENV`, `LD_PRELOAD`, ...).
 - Workflow snapshots and module packages are checked (size, sha256, AES-GCM), extracted without
   links, special files or paths outside the target, and capped in size and entry count.
-- Secret values, password answers and the attempt token are masked in logs sent to Bentra, in
+- Secret values, password answers, the attempt token and GitHub credentials are masked in logs sent to Bentra, in
   the completion report and in the runner's own console log. Masking is by exact value: a step
   that prints a secret base64-encoded or reversed defeats it.
 - A step's output is streamed in bounded pieces; the runner keeps 10 KB of it.

@@ -7,6 +7,7 @@ operation). The runner installs nothing for the workflow itself: its steps do.
 """
 import github_dispatch
 import module_step
+import trigger_workflow
 from iac import spec as iac_spec
 
 SETUP_STEP_NAME = "Set up job"
@@ -16,6 +17,7 @@ KIND_WORKFLOW = "workflow"
 KIND_OUTPUTS = "outputs"
 KIND_GITHUB_DISPATCH = "github_dispatch"
 KIND_MODULE = module_step.KIND
+KIND_TRIGGER_WORKFLOW = trigger_workflow.KIND
 PUBLISH_DATASETS_STEP_NAME = "Publish datasets"
 UNNAMED_STEP = "Unnamed step"
 
@@ -47,6 +49,11 @@ def build_step_plan(workflow: dict, publish_datasets: bool = False) -> list[dict
         if iac_spec.is_infrastructure_step(step):
             plan.append(_planned(len(plan), step.get("name") or UNNAMED_STEP, iac_spec.KIND,
                                  command=iac_spec.describe(step),
+                                 continue_on_error=step.get("continue_on_error", False)))
+            continue
+        if trigger_workflow.is_trigger_step(step):
+            plan.append(_planned(len(plan), step.get("name") or UNNAMED_STEP, KIND_TRIGGER_WORKFLOW,
+                                 command=trigger_workflow.describe(step),
                                  continue_on_error=step.get("continue_on_error", False)))
             continue
         dispatch = github_dispatch.is_dispatch_step(step)

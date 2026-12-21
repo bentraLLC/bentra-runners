@@ -50,10 +50,59 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `RUNNER_PLAN_KEY_FILE`: the plan key from a file (a mounted secret).
 - [docs/cloud-authentication.md](docs/cloud-authentication.md): how Infrastructure runs
   authenticate to Azure, AWS and Google Cloud. Runner-native identity is the recommended way.
+- **`trigger_workflow` step: start another Bentra workflow** (`trigger_workflow.py`,
+  `workflow_trigger_client.py`). Keys: `workflow` (the target's UUID), optional `inputs`
+  (up to 50 names; text, numbers or true/false; `${{ inputs.x }}`, `${{ vars.X }}` and
+  `${{ steps.id.outputs.k }}` are filled in), `wait` (default false), `timeout_minutes`
+  (1-1440, default 60), `fail_on_child_failure` (default true) and `auto_approve` (default
+  false: a form workflow's request is approved at once when Bentra allows it).
+  - The runner asks Bentra (`POST /api/v1/runner/runs/<job>/workflow-triggers/`); Bentra
+    decides whether the workflow may trigger the target and creates the child run or request.
+    A refusal fails the step with Bentra's reason; a 5xx or network error is retried three
+    times (Bentra creates one child per run and step, so a retry never starts a second one).
+  - Without `wait` the step passes once Bentra accepts; its outputs are `run_id`,
+    `request_id`, `url`, `status` and `conclusion` (empty). A "Bentra workflow" check links
+    the child.
+  - With `wait` the run pauses like an approval (`paused.kind: child_run`) and lets go of the
+    runner. When the child finishes, Bentra queues the run again with
+    `resume.kind: child_run`; the runner completes the step from the child's conclusion
+    without triggering again, and fails it unless the child succeeded or
+    `fail_on_child_failure` is false.
+  - Plan step kind `trigger_workflow`; invalid steps fail the run before any step executes.
+- **`github_workflow_dispatch` can use the workflow's own GitHub credentials**
+  (`github_auth.py`). A `GITHUB_TOKEN` variable, or `GITHUB_APP_ID`,
+  `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY` (the runner mints an installation
+  token for the one repository with Actions: write), replaces the connector; with neither the
+  connector is used as before. `GITHUB_API_URL` points explicit credentials at GitHub
+  Enterprise Server, for hosts the operator allows in `BENTRA_GITHUB_API_HOSTS`
+  (api.github.com always). Explicit credentials never fall back to the connector; a partial or
+  ambiguous set fails the run. The step log says which credentials were used.
 
 ### Changed
 - `RUNNER_PLAN_KEY` is never part of a step's environment.
 - The Linux VM installer copies the `iac` package.
+- **Upgrade note:** a workflow that already has a `GITHUB_TOKEN` variable (for its scripts)
+  and a `github_workflow_dispatch` step now dispatches with that token instead of the
+  connector; one that also has any `GITHUB_APP_*` variable fails "Set up job" as ambiguous.
+  Rename the variable to keep using the connector.
+- A workflow with a `github_workflow_dispatch` step and no connector now fails in "Set up
+  job" (after the run's variables are fetched), not before the plan, and only when it has no
+  GitHub variables either.
+- A run resumed after a pause keeps the failure path of a step that failed before it: later
+  steps run only when their condition asks about the failure.
+
+### Security
+- Secret variables, the GitHub credential variables and password answers are never passed to
+  a triggered workflow: an input that reads one, or contains a masked secret value, fails the
+  step without showing the value.
+- `GITHUB_TOKEN`, every line of `GITHUB_APP_PRIVATE_KEY` and minted installation tokens are
+  masked, whether or not the variables are marked secret.
+
+### Runner compatibility
+- Needs a Bentra build with the `trigger_workflow` step kind, the workflow-triggers endpoint
+  and `child_run` pauses and resumes. That build hands any run only to runners at 0.26.0 or
+  later (`RUNNER_MIN_VERSION`), and Infrastructure runs only to 0.26.0 or later
+  (`RUNNER_MIN_IAC_VERSION`).
 
 ## [0.25.2] - 2026-12-02
 

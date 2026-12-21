@@ -95,6 +95,19 @@ class DispatchTests(ClientTestCase):
         with self.assertRaisesRegex(GitHubError, "Actions: write"):
             self.dispatch()
 
+    def test_errors_name_the_credentials_used(self):
+        self.session.request.return_value = _resp(401, {"message": "Bad credentials"})
+        token = GitHubClient(TokenProvider(lambda: "ghp_x"), session=self.session, auth="token")
+        with self.assertRaisesRegex(GitHubError, "^GITHUB_TOKEN was rejected: expired or invalid$"):
+            token.dispatch("acme/platform", "deploy.yml", "main", {})
+        self.session.request.return_value = _resp(403, {"message": "Resource not accessible"})
+        with self.assertRaisesRegex(GitHubError, "^GITHUB_TOKEN can't dispatch to acme/platform "
+                                                 r"\(needs Actions: write on acme/platform\)"):
+            token.dispatch("acme/platform", "deploy.yml", "main", {})
+        app = GitHubClient(TokenProvider(lambda: "ghs_x"), session=self.session, auth="app")
+        with self.assertRaisesRegex(GitHubError, "^The GitHub App installation can't dispatch"):
+            app.dispatch("acme/platform", "deploy.yml", "main", {})
+
     def test_not_found(self):
         self.session.request.return_value = _resp(404, {"message": "Not Found"})
         with self.assertRaisesRegex(GitHubError, "wasn't found"):

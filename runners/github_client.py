@@ -93,9 +93,19 @@ def _rate_limit_wait(resp) -> float | None:
     return None
 
 
+# Who the step dispatched as, for error messages (github_auth kinds).
+_CREDENTIALS = {
+    "connector": "The workflow's GitHub connector",
+    "token": "GITHUB_TOKEN",
+    "app": "The GitHub App installation",
+}
+
+
 class GitHubClient:
-    def __init__(self, tokens: TokenProvider, session=None, api_url=GITHUB_API_URL, sleep=time.sleep):
+    def __init__(self, tokens: TokenProvider, session=None, api_url=GITHUB_API_URL, sleep=time.sleep,
+                 auth: str = "connector"):
         self._tokens = tokens
+        self._auth = auth
         self._session = session or requests.Session()
         self._api = api_url
         self._sleep = sleep
@@ -142,18 +152,19 @@ class GitHubClient:
             raise self._dispatch_error(resp, repo, workflow)
         raise GitHubError("GitHub kept rate-limiting the dispatch")
 
-    @staticmethod
-    def _dispatch_error(resp, repo, workflow):
+    def _dispatch_error(self, resp, repo, workflow):
         if resp.status_code >= 500:
             return AmbiguousDispatch(f"GitHub returned HTTP {resp.status_code}")
         detail = _message(resp)
+        if resp.status_code == 401 and self._auth == "token":
+            return GitHubError("GITHUB_TOKEN was rejected: expired or invalid")
         if resp.status_code in (401, 403):
             return GitHubError(
-                f"The workflow's GitHub connector can't dispatch to {repo} "
-                f"(needs Actions: write): {detail}"
+                f"{_CREDENTIALS.get(self._auth, _CREDENTIALS['connector'])} can't dispatch to {repo} "
+                f"(needs Actions: write on {repo}): {detail}"
             )
         if resp.status_code == 404:
-            return GitHubError(f"{repo} or its workflow {workflow} wasn't found, or the connector can't see it")
+            return GitHubError(f"{repo} or its workflow {workflow} wasn't found, or the credentials can't see it")
         return GitHubError(f"GitHub rejected the dispatch (HTTP {resp.status_code}): {detail}")
 
     def get_run(self, repo, run_id) -> dict:

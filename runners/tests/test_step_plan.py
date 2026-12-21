@@ -49,3 +49,13 @@ class BuildStepPlanTests(unittest.TestCase):
     def test_first_workflow_index_helper(self):
         plan = build_step_plan({"steps": [{"name": "A", "run": "a"}]})
         self.assertEqual(plan[-1]["index"], 1)
+
+
+class TriggerWorkflowPlanTests(unittest.TestCase):
+    def test_trigger_step_kind_and_command(self):
+        step = {"name": "Child", "continue_on_error": True,
+                "trigger_workflow": {"workflow": "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "wait": True}}
+        planned = build_step_plan({"steps": [step]})[-1]
+        self.assertEqual(planned, {"index": 1, "name": "Child", "kind": "trigger_workflow",
+                                   "command": "trigger workflow 1b4e28ba-2fa1-11d2-883f-0016d3cca427 (wait)",
+                                   "continue_on_error": True})

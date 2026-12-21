@@ -123,8 +123,9 @@ def check_fields(name: str, config: DispatchConfig, form_data: dict, secret_fiel
     return None
 
 
-def validate_steps(steps, form_data: dict, secret_fields, has_connector: bool) -> str | None:
-    """Plan-time check of every dispatch step. Returns the first error, or None."""
+def validate_steps(steps, form_data: dict, secret_fields) -> str | None:
+    """Plan-time check of every dispatch step. Returns the first error, or None. Credentials
+    are checked once the run's variables are known (github_auth.setup_problem)."""
     for step in steps:
         if not is_dispatch_step(step):
             continue
@@ -132,8 +133,6 @@ def validate_steps(steps, form_data: dict, secret_fields, has_connector: bool) -
         config, error = parse_config(step)
         if error:
             return error
-        if not has_connector:
-            return f"Step '{name}': `{STEP_KEY}` requires a workflow with a GitHub connector"
         error = check_fields(name, config, form_data, secret_fields)
         if error:
             return error

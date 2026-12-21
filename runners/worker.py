@@ -31,8 +31,9 @@ from step_plan import (
 from form_values import env_value
 from input_env import input_env_name, variable_env_name
 from step_env import uninstalled_dependency_notices, user_install_env
+import github_auth
 import github_dispatch
-from github_client import GitHubClient, TokenProvider
+from github_client import GitHubClient
 from github_step import CHECK_NAME as GITHUB_CHECK_NAME, DispatchRun
 from control_plane_health import ConnectivityTracker, api_url_problem
 from http_retry import RunnerSession
@@ -47,12 +48,14 @@ import masking
 import module_expressions
 import module_step
 import step_outputs
+import trigger_workflow
 from masking import mask, mask_steps
 from module_env import BuildContext
 from module_manager import ModuleManager, default_cache_dir
 from proc import kill_group
 from snapshot_client import SnapshotClient, SnapshotError, default_cache
 from vcs_credentials_client import VCSCredentialsClient
+from workflow_trigger_client import WorkflowTriggerClient
 
 # Exit codes for ephemeral mode
 EXIT_SUCCESS = 0
@@ -977,6 +980,54 @@ def _write_source_files(workspace_dir: str, files: list) -> str | None:
     return None
 
 
+class _StepReport:
+    """Log lines, checks and the result of a step the runner carries out itself."""
+
+    def __init__(self, name: str, index: int, log_publisher):
+        self.name = name
+        self.index = index
+        self.log_publisher = log_publisher
+        self.lines = []
+        self.checks = []
+        self.started_at = datetime.now(timezone.utc).isoformat()
+
+    def log(self, message: str, stream: str = "stdout") -> None:
+        self.lines.append(message)
+        logger.info(message)
+        if self.log_publisher is not None:
+            self.log_publisher.publish_line(self.name, stream, message, step_index=self.index)
+
+    def check(self, check: dict) -> None:
+        masked = masking.mask_value(check, masking.active())
+        self.checks.append(masked)
+        _publish_event(self.log_publisher, {"type": "step_check", "index": self.index, "check": masked})
+
+    def finish(self, step: dict, status: str, error: str, outputs=None, decision=None) -> dict:
+        """The step's result, after its step_end event."""
+        if error:
+            self.log(error, stream="stderr")
+        step_result = {
+            "name": self.name,
+            "index": self.index,
+            "status": status,
+            "started_at": self.started_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "exit_code": None,
+            "stdout": "\n".join(self.lines),
+            "stderr": error or "",
+            "checks": self.checks,
+            "continue_on_error": bool(step.get("continue_on_error", False)),
+            "tool_versions": {},
+        }
+        event = _step_end_event(self.index, status, decision=decision)
+        if outputs:
+            step_result["outputs"] = event["outputs"] = masking.mask_value(outputs, masking.active())
+        if decision is not None:
+            step_result["decision"] = decision
+        _publish_event(self.log_publisher, event)
+        return step_result
+
+
 class WorkflowRunner:
     """Main workflow runner that processes jobs from Bentra API"""
 
@@ -998,6 +1049,7 @@ class WorkflowRunner:
             session=self._session,
         )
         self.secrets_client = SecretsClient(api_url=BENTRA_API_URL, session=self._session)
+        self.workflow_trigger_client = WorkflowTriggerClient(BENTRA_API_URL, self._session)
         self.snapshot_client = SnapshotClient(
             api_url=BENTRA_API_URL, session=self._session, cache=default_cache()
         )
@@ -1171,7 +1223,8 @@ class WorkflowRunner:
                 inputs_dir = tempfile.mkdtemp(prefix="inputs_")
                 executor.inputs_dir = inputs_dir
 
-            if not self._finish_setup(executor, job_id, log_publisher, result):
+            if not self._finish_setup(executor, job_id, log_publisher, result, steps=workflow["steps"],
+                                      has_connector=bool((job.get("vcs_connector") or {}).get("id"))):
                 return
 
             first_index = first_workflow_index(plan)
@@ -1309,7 +1362,6 @@ class WorkflowRunner:
             [step for step in workflow["steps"] if isinstance(step, dict)],
             _job_form_data(job),
             job.get("secret_fields"),
-            has_connector=bool((job.get("vcs_connector") or {}).get("id")),
         )
         if dispatch_error:
             _fail(result, f"Invalid workflow YAML format: {dispatch_error}")
@@ -1329,6 +1381,11 @@ class WorkflowRunner:
             [step for step in workflow["steps"] if isinstance(step, dict)])
         if approval_error:
             _fail(result, f"Invalid workflow YAML format: {approval_error}")
+            return None
+        trigger_error = trigger_workflow.validate_steps(
+            [step for step in workflow["steps"] if isinstance(step, dict)])
+        if trigger_error:
+            _fail(result, f"Invalid workflow YAML format: {trigger_error}")
             return None
         condition_error = _condition_problem(
             [step for step in workflow["steps"] if isinstance(step, dict)])
@@ -1494,7 +1551,7 @@ class WorkflowRunner:
         _publish_event(log_publisher, event)
         return step_result
 
-    def _finish_setup(self, executor, job_id, log_publisher, result):
+    def _finish_setup(self, executor, job_id, log_publisher, result, steps=(), has_connector=False):
         """Tool versions + run secrets close out the "Set up job" step."""
         image_tools.link_image_tools()
         tool_setup_result = executor.setup_workflow_tools()
@@ -1518,6 +1575,12 @@ class WorkflowRunner:
             _fail(result, f"Secret fetch failed: {e}")
             return False
         masking.add_active(self.secrets_client.secret_values)
+        github_auth.mask_variables(executor.openbao_secrets)
+        auth_problem = github_auth.setup_problem(
+            [step for step in steps if isinstance(step, dict)], executor.openbao_secrets, has_connector)
+        if auth_problem:
+            _fail(result, f"GitHub auth: {auth_problem}")
+            return False
         refused = sorted(name for name in executor.openbao_secrets
                          if variable_env_name(name) is None)
         if refused:
@@ -1556,9 +1619,11 @@ class WorkflowRunner:
         executor.step_outputs = self._outputs
         if iac_spec.uses_infrastructure(steps):
             self._iac = self._infrastructure_steps(executor, steps, first_index, job)
-        # An approved run continues at the step it stopped at (approval_step.py).
+        # An approved run, or one whose child run finished, continues at the step it stopped
+        # at (approval_step.py, trigger_workflow.py).
         resume = job.get("resume") if isinstance(job.get("resume"), dict) else None
         resume_at = resume.get("step_index") if resume else None
+        child_resume = bool(resume) and resume.get("kind") == trigger_workflow.CHILD_RUN
         done_before = approval_step.restore(resume) if resume else {}
 
         for offset, step in enumerate(_dict_steps(steps)):
@@ -1575,13 +1640,19 @@ class WorkflowRunner:
                 earlier = self._restore_step(step, done_before.get(index))
                 if earlier == "failed":
                     run_failed_by = run_failed_by or (f"Step '{step_name}' failed", index)
+                    if not (done_before.get(index) or {}).get("continue_on_error"):
+                        failed_step = failed_step or step_name
                 continue
-            if failed_step is not None and not _runs_after_failure(step):
+            finishing_child = child_resume and index == resume_at
+            if failed_step is not None and not finishing_child and not _runs_after_failure(step):
                 self._record_status(step, "skipped")
                 continue  # not reached: Bentra marks it skipped when the run completes
-            decision = self._decide(step, executor, job, failed_step)
+            # A child run's step already passed its condition before the pause.
+            decision = None if finishing_child else self._decide(step, executor, job, failed_step)
             remaining = overall_timeout - (time.time() - start_time)
-            if decision is not None and "error" in decision:
+            if finishing_child:
+                step_result = self._finish_child_step(step, step_name, index, resume, log_publisher)
+            elif decision is not None and "error" in decision:
                 step_result = self._condition_failed(step_name, index, decision, log_publisher)
             elif decision is not None and not decision["result"]:
                 logger.info(f"Step '{step_name}' skipped: if: {decision['expression']} is false")
@@ -1598,13 +1669,19 @@ class WorkflowRunner:
             elif iac_spec.is_infrastructure_step(step):
                 step_result = self._execute_infrastructure_step(
                     step, index, remaining, log_publisher, **_decision_argument(decision))
+            elif trigger_workflow.is_trigger_step(step):
+                step_result = self._execute_trigger_step(
+                    step, step_name, index, offset, executor, job, log_publisher, result, decision)
+                if result["status"] == "paused":
+                    return
             elif module_step.is_module_step(step):
                 step_result = self._execute_module_step(
                     executor, step, index, remaining, log_publisher, job,
                     **_decision_argument(decision))
             elif github_dispatch.is_dispatch_step(step):
                 step_result = self._execute_dispatch_step(
-                    step, index, job, remaining, log_publisher, **_decision_argument(decision))
+                    step, index, job, remaining, log_publisher, **_decision_argument(decision),
+                    variables=executor.openbao_secrets)
             elif not step.get("run", ""):
                 logger.warning(f"Step '{step_name}' has no 'run' command, skipping")
                 _publish_event(log_publisher, _step_end_event(index, "skipped"))
@@ -1640,7 +1717,8 @@ class WorkflowRunner:
         if result["status"] == "paused":
             return
         if handled_steps_count == 0:
-            _fail(result, f"Workflow contains no executable steps (`run` or `{github_dispatch.STEP_KEY}`)")
+            _fail(result, "Workflow contains no executable steps (`run`, `module`, "
+                          f"`{github_dispatch.STEP_KEY}` or `{trigger_workflow.STEP_KEY}`)")
         elif run_failed_by is not None:
             result["error"], result["failed_step_index"] = run_failed_by
             result["status"] = "failed"
@@ -1662,6 +1740,55 @@ class WorkflowRunner:
         logger.info(f"Step '{step_name}' needs approval; pausing the run")
         result["status"] = "paused"
         result["paused"] = {"step_index": index, "step_name": step_name, "message": message}
+
+    def _execute_trigger_step(self, step, step_name, index, position, executor, job, log_publisher,
+                              result, decision=None) -> dict:
+        """Ask Bentra to start the step's workflow (validated at plan time). Without ``wait``
+        the step succeeds once Bentra accepts; with it the run pauses (result["paused"])
+        until Bentra reports the child finished."""
+        config, _ = trigger_workflow.parse_config(step)
+        _publish_event(log_publisher, _step_start_event(index, step_name, trigger_workflow.KIND))
+        report = _StepReport(step_name, index, log_publisher)
+        variables = executor.variables if isinstance(executor.variables, dict) else {}
+        try:
+            inputs = trigger_workflow.resolve_inputs(
+                config, {"steps": self._outputs, "inputs": _job_form_data(job), "vars": variables},
+                self.secrets_client.secret_names, job.get("secret_fields") or (), masking.active())
+            report.log(f"Triggering workflow {config.workflow} with {len(inputs)} input(s)")
+            child = self.workflow_trigger_client.trigger(
+                str(job.get("job_id", "")),
+                trigger_workflow.request_body(config, inputs, index, position))
+        except (trigger_workflow.TriggerError, RuntimeError) as exc:
+            return report.finish(step, "failed", str(exc), decision=decision)
+        report.check(trigger_workflow.trigger_check(child))
+        report.log(f"Bentra workflow: {child.get('url') or child.get('run_id') or child.get('request_id')}")
+        if config.wait:
+            logger.info(f"Step '{step_name}' waits for its child run; pausing the run")
+            result["status"] = "paused"
+            result["paused"] = trigger_workflow.paused(index, step_name, child, config)
+            return {}
+        return self._record_outputs(step, report.finish(
+            step, "success", "", outputs=trigger_workflow.accepted_outputs(child), decision=decision))
+
+    def _finish_child_step(self, step, step_name, index, resume, log_publisher) -> dict:
+        """The waiting step of a resumed run: Bentra says how its child ended. Never triggers
+        again."""
+        _publish_event(log_publisher, _step_start_event(index, step_name, trigger_workflow.KIND))
+        report = _StepReport(step_name, index, log_publisher)
+        config, problem = (trigger_workflow.parse_config(step) if trigger_workflow.is_trigger_step(step)
+                           else (None, "the run resumed at a step that isn't trigger_workflow"))
+        child = resume.get("child")
+        if config is None or not isinstance(child, dict):
+            return report.finish(step, "failed", problem or "Bentra resumed the run without the child run's result")
+        status, error, outputs = trigger_workflow.finished(config, child)
+        report.check(trigger_workflow.finished_check(child, status))
+        return self._record_outputs(step, report.finish(step, status, error, outputs=outputs))
+
+    def _record_outputs(self, step, step_result) -> dict:
+        step_id = step.get("id")
+        if isinstance(step_id, str) and step_result.get("outputs"):
+            self._outputs[step_id] = step_result["outputs"]
+        return step_result
 
     def _restore_step(self, step, earlier) -> str:
         """A step that ran before the pause: its outputs and result, for conditions and
@@ -1719,8 +1846,9 @@ class WorkflowRunner:
         return {**_skipped_step(name, index, decision), "status": "failed", "stderr": message}
 
     def _execute_dispatch_step(self, step, index, job, timeout_seconds, log_publisher,
-                               decision=None):
-        """Trigger a GitHub Actions workflow and wait for it (validated at plan time)."""
+                               decision=None, variables=None):
+        """Trigger a GitHub Actions workflow and wait for it (validated at plan time). The
+        run's variables choose the credentials (github_auth.py)."""
         name = step.get("name") or "Unnamed step"
         config, _ = github_dispatch.parse_config(step)
         lines, checks = [], []
@@ -1739,9 +1867,6 @@ class WorkflowRunner:
             _publish_event(log_publisher, {"type": "step_check", "index": index, "check": check})
 
         connector_id = (job.get("vcs_connector") or {}).get("id")
-        tokens = TokenProvider(lambda: self.vcs_credentials_client.fetch_token(
-            connector_id, job_id=str(job.get("job_id", "")), repo=config.repo
-        ))
         context = {
             "run_id": job.get("run_id"),
             "attempt_id": job.get("job_id"),
@@ -1750,9 +1875,10 @@ class WorkflowRunner:
         if config.timeout_minutes is not None:
             timeout_seconds = min(timeout_seconds, config.timeout_minutes * 60)
         try:
+            client = self._github_client(config.repo, variables, connector_id, job, log)
             inputs = github_dispatch.build_inputs(config, _job_form_data(job), job.get("secret_fields"), context)
             status, error = DispatchRun(
-                GitHubClient(tokens), config, inputs,
+                client, config, inputs,
                 timeout_seconds=max(0, int(timeout_seconds)), log=log, publish_check=publish_check,
             ).execute()
         except Exception as e:  # token fetch, oversized inputs, unexpected responses
@@ -1778,6 +1904,22 @@ class WorkflowRunner:
             step_result["decision"] = decision
         _publish_event(log_publisher, _step_end_event(index, status, decision=decision))
         return step_result
+
+    def _github_client(self, repo, variables, connector_id, job, log):
+        """A GitHub client with the credentials the run's variables select. Explicit
+        credentials never fall back to the connector."""
+        auth = github_auth.select(variables if isinstance(variables, dict) else {})
+        github_auth.mask(auth)
+        if auth.kind == github_auth.CONNECTOR and not connector_id:
+            raise github_auth.GitHubAuthError(
+                "No GitHub credentials: the workflow has no GitHub connector and no "
+                "GITHUB_TOKEN or GITHUB_APP_* variables")
+        log(auth.description)
+        tokens = github_auth.token_provider(auth, repo, lambda: self.vcs_credentials_client.fetch_token(
+            connector_id, job_id=str(job.get("job_id", "")), repo=repo))
+        if auth.kind == github_auth.CONNECTOR:
+            return GitHubClient(tokens)
+        return GitHubClient(tokens, api_url=auth.api_url, auth=auth.kind)
 
     @staticmethod
     def _close_log_stream(log_publisher, result):

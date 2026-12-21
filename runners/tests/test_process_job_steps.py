@@ -442,11 +442,11 @@ class GitHubDispatchStepTests(ProcessJobHarness):
         self.assertIn("password fields are never sent", result["error"])
         self.publisher.publish_plan.assert_not_called()
 
-    def test_workflow_without_connector_fails_at_plan_time(self):
+    def test_workflow_without_connector_or_variables_fails_setup(self):
         self.workflow = {"steps": [_dispatch_step()]}
         result = self.run_job(_build_job())
         self.assertIn("GitHub connector", result["error"])
-        self.publisher.publish_plan.assert_not_called()
+        self.executor.execute_step.assert_not_called()
 
     def test_end_to_end_with_github_mocked(self):
         self.workflow = {"steps": [_dispatch_step(inputs="bentra.form_payload")]}

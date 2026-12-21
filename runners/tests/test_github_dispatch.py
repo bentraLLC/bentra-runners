@@ -53,21 +53,22 @@ class ParseConfigTests(unittest.TestCase):
 
 class ValidateStepsTests(unittest.TestCase):
     def test_password_field_in_named_inputs(self):
-        error = gd.validate_steps([_step(inputs=["db_password"])], {"db_password": "x"}, ["db_password"], True)
+        error = gd.validate_steps([_step(inputs=["db_password"])], {"db_password": "x"}, ["db_password"])
         self.assertIn("password fields are never sent", error)
 
     def test_object_field_in_named_inputs(self):
-        error = gd.validate_steps([_step(inputs=["labels"])], {"labels": {"team": "a"}}, [], True)
+        error = gd.validate_steps([_step(inputs=["labels"])], {"labels": {"team": "a"}}, [])
         self.assertIn("bentra.form_payload", error)
 
-    def test_requires_connector(self):
-        self.assertIn("GitHub connector", gd.validate_steps([_step()], {}, [], has_connector=False))
+    def test_credentials_are_checked_after_the_plan(self):
+        # Workflow variables can hold them (github_auth.setup_problem), known only after setup.
+        self.assertIsNone(gd.validate_steps([_step()], {}, []))
 
     def test_run_steps_are_ignored(self):
-        self.assertIsNone(gd.validate_steps([{"run": "echo"}], {}, [], has_connector=False))
+        self.assertIsNone(gd.validate_steps([{"run": "echo"}], {}, []))
 
     def test_unsubmitted_field_is_allowed(self):
-        self.assertIsNone(gd.validate_steps([_step(inputs=["hidden_field"])], {}, [], True))
+        self.assertIsNone(gd.validate_steps([_step(inputs=["hidden_field"])], {}, []))
 
 
 class BuildInputsTests(unittest.TestCase):

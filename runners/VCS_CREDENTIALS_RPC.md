@@ -1,39 +1,37 @@
 # Runner VCS Credentials Fetch
 
-This runner fetches clone credentials synchronously over REST at execution time.
+Runners don't clone: Bentra publishes each workflow version as a snapshot (or inline files)
+that the runner downloads. The only provider token a runner asks Bentra for is the one a
+`github_workflow_dispatch` step uses when the workflow's connector supplies the GitHub
+credentials.
 
 ## Why
 
-- Job payloads (`GET /api/v1/runner/jobs/next/`) carry connector metadata only
-  (`id`, `vcs_type`, `auth_type`, `owner`, `client_id`) — no secrets.
-- Sensitive credentials are resolved on demand via a dedicated endpoint, scoped
-  to the runner's organization.
+- Job payloads (`GET /api/v1/runner/jobs/next/`) carry `vcs_connector` (or `null`) without a
+  token or secret; the runner reads only its `id`.
+- Tokens are minted on demand by a dedicated endpoint, scoped to the attempt the runner holds
+  and the one repository the step dispatches to.
 
 ## Runner Files
 
-- HTTP client: `runners/vcs_credentials_client.py`
-- Worker integration: `runners/worker.py` (`WorkflowRunner.process_job`)
-- Clone-URL credential injection: `worker.py::_inject_clone_credentials` /
-  `_CLONE_USERINFO_BUILDERS`
-
-## Runtime Behavior
-
-1. Worker receives a job with `vcs_connector` metadata (`null` for public repos).
-2. If present, worker calls `VCSCredentialsClient.fetch_token(connector_id)`, a
-   synchronous `GET {BENTRA_API_URL}/api/v1/runner/connectors/<connector_id>/token/`
-   authenticated with the runner's bearer token.
-3. Worker clones the repo, injecting the returned token into the clone URL per
-   `vcs_connector.vcs_type` (see `_CLONE_USERINFO_BUILDERS` in `worker.py`) —
-   e.g. `x-access-token:<token>@` for GitHub, `oauth2:<token>@` for GitLab.
-   Unregistered `vcs_type`s are cloned without credential injection.
-4. Worker never logs raw token values (`_sanitize_secret` redacts them from
-   audit entries on both success and failure paths).
+- HTTP client: `runners/vcs_credentials_client.py` (`VCSCredentialsClient.fetch_token`)
+- Credential choice: `runners/github_auth.py` (`select`, `token_provider`, `setup_problem`)
+- Worker integration: `runners/worker.py` (`WorkflowRunner._execute_dispatch_step`,
+  `_github_client`); token refresh: `runners/github_client.py` (`TokenProvider`)
 
 ## Request
 
-`GET /api/v1/runner/connectors/<connector_id>/token/`, Bearer-authenticated
-with `BENTRA_RUNNER_TOKEN`. No request body — the connector's `vcs_type` and
-`auth_type` are looked up server-side from the connector id.
+`GET /api/v1/runner/connectors/<connector_id>/token/?job_id=<attempt id>&repo=<owner>/<name>`
+
+Sent on the runner's session with the claim's attempt token (`X-Attempt-Token`; also the
+`Authorization: Bearer <runner token>` header when the process holds the token, which an
+executor never does). A redirect to another host drops both. No request body: Bentra looks
+up the connector's provider and auth type from its id.
+
+Bentra checks that the attempt is RUNNING, belongs to the runner's organization and pool and
+is held under that attempt token, that the connector is the one attached to the run's
+workflow, and that `repo`'s owner is the connector's `owner`. `job_id` and `repo` are both
+required: a request without them is refused.
 
 ## Response Contract (Bentra API -> runner)
 
@@ -43,8 +41,8 @@ Success:
 {
   "ok": true,
   "token": "<string>",
-  "auth_type": "pat | github_app | app_password",
-  "vcs_type": "github | gitlab | ..."
+  "auth_type": "pat | github_app",
+  "vcs_type": "github"
 }
 ```
 
@@ -59,43 +57,43 @@ Error:
 
 Failure behavior (`VCSCredentialsClient.fetch_token`):
 
-- 404 raises a clear "connector not found" error.
+- Connection errors and 5xx are retried with backoff (`http_retry.send_with_retry`).
+- 400 (malformed `repo`) and 403 (owner isn't the connector's) raise Bentra's `error`.
+- 404 (no such held attempt or connector) raises "VCS connector not found".
 - 502 raises the upstream error message from the response body.
 - Other non-2xx raises a generic HTTP error.
 - Missing/empty/non-string `token` raises a contract error.
-- Errors include safe context (e.g. `connector_id`, `auth_type`) and never leak the token itself.
+- The token itself is never logged: `TokenProvider` adds it to the job's masked values.
 
-## Adding a New Connector Type
+For GitHub App connectors Bentra mints an uncached installation token limited to that
+repository with `actions: write` and `metadata: read`; PAT connectors get the same PAT. The
+runner re-fetches after a 401 from GitHub and once a token is 30 minutes old.
 
-Two registries need an entry, both keyed by `vcs_type`:
+## Explicit credentials (0.26.0+)
 
-1. **`bento` repo** — `vcs_connectors/provider.py::_TOKEN_FETCHERS`, mapping
-   `vcs_type` to that provider's `get_*_token_for_connector` function. This is
-   what `ConnectorTokenView` dispatches through.
-2. **`bentra-runners` repo** — `worker.py::_CLONE_USERINFO_BUILDERS`, mapping
-   `vcs_type` to a function building the clone URL's HTTP Basic auth userinfo
-   (e.g. `lambda token: f"oauth2:{token}"`).
+A `github_workflow_dispatch` step skips the connector when the run's variables (workflow
+variables or collections, upper-cased) hold GitHub credentials:
 
-Without an entry in (1), the token endpoint returns a 502 for that connector
-type. Without an entry in (2), the clone proceeds unauthenticated (the token
-is silently not injected into the URL) rather than guessing an auth scheme.
+| Variables | Credentials |
+|---|---|
+| `GITHUB_TOKEN` | that token |
+| `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY` (all three) | an installation token the runner mints: RS256 JWT (`iat` now-60s, `exp` now+540s, `iss` app id), then `POST /app/installations/<id>/access_tokens` with `{"repositories": ["<name>"], "permissions": {"actions": "write", "metadata": "read"}}` |
+| neither | the connector, as above |
 
-## Run-scoped access (0.4.0+)
-
-From 0.4.0 the runner scopes the connector-token request to the job it holds
-(0.8.0: `?job_id=<attempt id>`; the `kind` param went away with process jobs).
-Bentra verifies the run is RUNNING, belongs to the
-runner's org and pool, and that the connector is the one attached to that run's
-workflow; otherwise it returns 404. Unscoped requests are still accepted
-by Bentra for one release (logged as legacy) and will then be rejected.
-
-## Repository-scoped tokens (0.11.0+)
-
-`github_workflow_dispatch` steps add `&repo=<owner>/<name>`. Bentra returns 400
-for a malformed repo and 403 when its owner isn't the connector's `owner`. For
-GitHub App connectors it mints an uncached token limited to that repository with
-`actions: write` and `metadata: read`; PAT connectors get the same PAT. The
-runner re-fetches after a 401 and once a token is 30 minutes old.
+- `GITHUB_TOKEN` together with any `GITHUB_APP_*` variable fails ("ambiguous GitHub auth"); a
+  partial App set fails naming the missing variables. With a connector or without, explicit
+  credentials never fall back to it.
+- `GITHUB_API_URL` (https only) replaces `https://api.github.com` for explicit credentials
+  (GitHub Enterprise Server).
+- The check runs in "Set up job", after the variables are fetched: a dispatch step with
+  neither a connector nor variables, or with a bad set, fails the run there.
+- The step log says which was used: "GitHub auth: workflow variables (token)", "... (GitHub
+  App <app id>)" or "GitHub auth: workflow's connector".
+- Masked: the token, every line of the private key, each minted installation token. Minting
+  uses its own HTTP session, so Bentra's job credentials never reach GitHub.
+- Minting errors: 401 "GitHub App credentials were rejected", 404 "installation not found or
+  can't access owner/repo", 422 "can't grant Actions: write on owner/repo". A dispatch
+  rejected with 401 for `GITHUB_TOKEN` says "GITHUB_TOKEN was rejected: expired or invalid".
 
 # Run Variables (Secrets) Fetch
 
@@ -110,8 +108,8 @@ contacts OpenBao.
 
 ## Request
 
-`GET /api/v1/runner/runs/<job_id>/secrets/`,
-Bearer-authenticated with `BENTRA_RUNNER_TOKEN`.
+`GET /api/v1/runner/runs/<job_id>/secrets/`, with the claim's attempt token
+(`X-Attempt-Token`).
 
 ## Response
 
