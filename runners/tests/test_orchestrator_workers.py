@@ -322,7 +322,7 @@ def test_engine_mirror_settings_reach_the_worker_but_never_the_plan_key(orch, mo
     assert "RUNNER_PLAN_KEY" not in environment
 
 
-PLAN_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="  # base64 of 32 bytes
+PLAN_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="  # base64 of 32 bytes  gitleaks:allow
 
 
 def archive_members(container):
