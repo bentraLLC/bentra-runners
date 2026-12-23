@@ -48,6 +48,7 @@ import masking
 import module_expressions
 import module_step
 import step_outputs
+import stack_step
 import trigger_workflow
 from masking import mask, mask_steps
 from module_env import BuildContext
@@ -1382,8 +1383,9 @@ class WorkflowRunner:
         if approval_error:
             _fail(result, f"Invalid workflow YAML format: {approval_error}")
             return None
-        trigger_error = trigger_workflow.validate_steps(
-            [step for step in workflow["steps"] if isinstance(step, dict)])
+        trigger_error = (
+            trigger_workflow.validate_steps([s for s in workflow["steps"] if isinstance(s, dict)])
+            or stack_step.validate_steps([s for s in workflow["steps"] if isinstance(s, dict)]))
         if trigger_error:
             _fail(result, f"Invalid workflow YAML format: {trigger_error}")
             return None
@@ -1674,6 +1676,11 @@ class WorkflowRunner:
                     step, step_name, index, offset, executor, job, log_publisher, result, decision)
                 if result["status"] == "paused":
                     return
+            elif stack_step.is_stack_step(step):
+                step_result = self._execute_stack_step(
+                    step, step_name, index, offset, job, log_publisher, result, decision)
+                if result["status"] == "paused":
+                    return
             elif module_step.is_module_step(step):
                 step_result = self._execute_module_step(
                     executor, step, index, remaining, log_publisher, job,
@@ -1718,7 +1725,7 @@ class WorkflowRunner:
             return
         if handled_steps_count == 0:
             _fail(result, "Workflow contains no executable steps (`run`, `module`, "
-                          f"`{github_dispatch.STEP_KEY}` or `{trigger_workflow.STEP_KEY}`)")
+                          f"`{github_dispatch.STEP_KEY}`, `{trigger_workflow.STEP_KEY}` or `{stack_step.STEP_KEY}`)")
         elif run_failed_by is not None:
             result["error"], result["failed_step_index"] = run_failed_by
             result["status"] = "failed"
@@ -1770,9 +1777,33 @@ class WorkflowRunner:
         return self._record_outputs(step, report.finish(
             step, "success", "", outputs=trigger_workflow.accepted_outputs(child), decision=decision))
 
+    def _execute_stack_step(self, step, step_name, index, position, job, log_publisher, result,
+                            decision=None) -> dict:
+        """Ask Bentra to create the step's stack and queue its first run, then pause
+        (result["paused"]) until Bentra reports that run finished."""
+        block, _ = stack_step.parse_config(step)
+        _publish_event(log_publisher, _step_start_event(index, step_name, stack_step.KIND))
+        report = _StepReport(step_name, index, log_publisher)
+        try:
+            values = stack_step.render_values(
+                block, {"steps": self._outputs, "inputs": _job_form_data(job)})
+            report.log("Creating the stack and queuing its first run")
+            child = self.workflow_trigger_client.create_stack(
+                str(job.get("job_id", "")), stack_step.request_body(values, index, position))
+        except (stack_step.StackStepError, RuntimeError) as exc:
+            return report.finish(step, "failed", str(exc), decision=decision)
+        report.check(stack_step.created_check(child))
+        report.log(f"Bentra stack: {(child.get('stack') or {}).get('url') or child.get('url')}")
+        logger.info(f"Step '{step_name}' waits for its stack's first run; pausing the run")
+        result["status"] = "paused"
+        result["paused"] = stack_step.paused(index, step_name, child, block)
+        return {}
+
     def _finish_child_step(self, step, step_name, index, resume, log_publisher) -> dict:
         """The waiting step of a resumed run: Bentra says how its child ended. Never triggers
         again."""
+        if stack_step.is_stack_step(step):
+            return self._finish_stack_step(step, step_name, index, resume, log_publisher)
         _publish_event(log_publisher, _step_start_event(index, step_name, trigger_workflow.KIND))
         report = _StepReport(step_name, index, log_publisher)
         config, problem = (trigger_workflow.parse_config(step) if trigger_workflow.is_trigger_step(step)
@@ -1782,6 +1813,16 @@ class WorkflowRunner:
             return report.finish(step, "failed", problem or "Bentra resumed the run without the child run's result")
         status, error, outputs = trigger_workflow.finished(config, child)
         report.check(trigger_workflow.finished_check(child, status))
+        return self._record_outputs(step, report.finish(step, status, error, outputs=outputs))
+
+    def _finish_stack_step(self, step, step_name, index, resume, log_publisher) -> dict:
+        _publish_event(log_publisher, _step_start_event(index, step_name, stack_step.KIND))
+        report = _StepReport(step_name, index, log_publisher)
+        child = resume.get("child")
+        if not isinstance(child, dict):
+            return report.finish(step, "failed", "Bentra resumed the run without the stack's result")
+        status, error, outputs = stack_step.finished(child)
+        report.check(stack_step.finished_check(child, status))
         return self._record_outputs(step, report.finish(step, status, error, outputs=outputs))
 
     def _record_outputs(self, step, step_result) -> dict:

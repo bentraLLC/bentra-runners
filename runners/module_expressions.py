@@ -64,6 +64,11 @@ def _dig(value, keys):
     return value
 
 
+def text(value) -> str:
+    """How a value reads inside a longer string."""
+    return _text(value)
+
+
 def _text(value) -> str:
     if isinstance(value, str):
         return value

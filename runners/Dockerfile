@@ -139,7 +139,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --require-hashes -r requirements.txt
 
 # Copy application code last (changes most frequently)
-COPY --chown=root:root --chmod=0644 worker.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py handoff.py step_env.py image_tools.py github_dispatch.py github_client.py github_step.py capabilities.py proc.py sealing.py env_prepare.py module_env.py module_expressions.py module_manager.py module_contract.py module_step.py module_auth.py conditions.py step_outputs.py approval_step.py trigger_workflow.py workflow_trigger_client.py github_auth.py ./
+COPY --chown=root:root --chmod=0644 worker.py secrets_client.py vcs_credentials_client.py checks.py log_publisher.py step_plan.py datasets.py control_plane_health.py http_retry.py masking.py snapshot_client.py archive_cache.py form_values.py input_env.py handoff.py step_env.py image_tools.py github_dispatch.py github_client.py github_step.py capabilities.py proc.py sealing.py env_prepare.py module_env.py module_expressions.py module_manager.py module_contract.py module_step.py module_auth.py conditions.py step_outputs.py approval_step.py trigger_workflow.py stack_step.py workflow_trigger_client.py github_auth.py ./
 # Infrastructure steps (docs/infrastructure-steps.md): the package and the publisher keys the
 # engines' release signatures are checked against.
 COPY --chown=root:root iac/ ./iac/
