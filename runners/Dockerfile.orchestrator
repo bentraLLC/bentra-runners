@@ -3,7 +3,7 @@
 # Only needs Python, requests, and the Docker SDK to spawn sibling containers.
 # Does NOT include kubectl, Terraform, or OpenTofu (those live in the worker image).
 
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
 # Debian security fixes (e.g. zlib1g) often land before a new python:slim tag. APT_REFRESH
 # (the build date, set by publish.yml) keeps a cached copy of this layer from outliving a day.
