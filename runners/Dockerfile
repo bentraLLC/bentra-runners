@@ -5,7 +5,7 @@
 # Stage 1: Base system dependencies
 # Base and tool images are pinned by digest (Dependabot proposes the updates), so a build
 # can't silently pick up a different image under the same tag.
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS base
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f AS base
 
 # Install core system tools required for workflow execution. Upgrade the base image's own
 # packages first: Debian security fixes (e.g. zlib1g) often land before a new python:slim tag.
