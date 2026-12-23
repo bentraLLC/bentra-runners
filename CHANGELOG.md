@@ -25,6 +25,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the step. A workflow may have any number of `stack` steps.
 - Plan step kind `stack`; needs a Bentra build with that kind and the stack step endpoint.
 
+### Security
+- The image scan ignores 21 more node-tar CVEs in the tar bundled inside npm: every npm
+  release still bundles tar 7.5.22 and the fixes are in tar 8, which npm can't use yet. Reasons
+  in `.trivyignore`.
+
+0.26.0 was never published: this is the first release with its changes.
+
 ## [0.26.0] - 2026-12-20
 
 ### Added

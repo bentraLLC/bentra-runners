@@ -9,7 +9,31 @@ CVE-2026-97689
 GHSA-6v7p-g79w-8964
 CVE-2026-114613
 
-# node-tar bundled inside npm (npm/node_modules/tar): the latest npm 11 still depends on
-# tar ^7.5.22 and the fix is only in tar 8. A hang in UnpackSync when an entry fails; it only
-# affects `npm install` that a step runs, inside that job's own container.
+# node-tar bundled inside npm (npm/node_modules/tar): the latest npm (11 and 12.2.3) still
+# bundles tar 7.5.22, and most fixes are only in tar 8, a rewrite npm can't use yet (swapped
+# in, every npm install fails). These hangs, memory blow-ups and path/link escapes need a
+# malicious package archive; npm only unpacks what a step or a module's `npm ci` asks for,
+# and such a package already runs its install scripts, inside that job's own non-root
+# container. Remove these once npm bundles a fixed tar.
+CVE-2026-140118
+CVE-2026-140119
+CVE-2026-140229
+CVE-2026-140230
+CVE-2026-140231
+CVE-2026-140234
+CVE-2026-140235
+CVE-2026-140236
+CVE-2026-140238
+CVE-2026-140239
+CVE-2026-140240
+CVE-2026-140241
+CVE-2026-140242
+CVE-2026-140244
+CVE-2026-140245
+CVE-2026-140246
+CVE-2026-140247
+CVE-2026-140248
+CVE-2026-140249
+CVE-2026-140250
+CVE-2026-140251
 CVE-2026-140252

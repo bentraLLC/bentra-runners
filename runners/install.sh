@@ -29,7 +29,7 @@ set -euo pipefail
 # Defaults
 # ──────────────────────────────────────────────────────────────
 # Kept equal to the repo's VERSION file (CI checks it): bump both when cutting a release.
-BENTRA_VERSION="0.26.0"
+BENTRA_VERSION="0.27.0"
 GITHUB_REPO="bentraLLC/bentra-runners"
 RUNNER_USER="bentra-runner"
 BASE_INSTALL_DIR="/opt/bentra-runner"
