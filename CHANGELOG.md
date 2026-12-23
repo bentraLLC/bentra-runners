@@ -10,6 +10,21 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   page, issue forms and third-party notices. The images carry `org.opencontainers.image.licenses`.
 - The sample workflow moved to `examples/github-smoke-test/`; the dev scripts to `scripts/dev/`.
 
+## [0.27.0] - 2026-12-22
+
+### Added
+- **`stack` step: create a stack from a workflow** (`stack_step.py`). Bentra validates the
+  block when the version is published and keeps everything but its templated values; the
+  runner fills in `name`, `description`, `tags` and `variables` holding `${{ }}` from the
+  run's inputs and earlier steps' outputs (never `vars`), posts them to
+  `runs/<job>/stacks/` with the attempt token, and pauses the run until the stack's first
+  run ends (`resume.kind: child_run`, like a waiting `trigger_workflow`). The step's outputs
+  are `run_id`, `url`, `conclusion` and `stack` (`id`, `name`, `status`, `url`, and the
+  stack's outputs that are not sensitive), so a later step can read
+  `${{ steps.<id>.outputs.stack.outputs.<name> }}`. A first run that does not succeed fails
+  the step. A workflow may have any number of `stack` steps.
+- Plan step kind `stack`; needs a Bentra build with that kind and the stack step endpoint.
+
 ## [0.26.0] - 2026-12-20
 
 ### Added

@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/bentrallc/runner
-  tag: "0.26.0"
+  tag: "0.27.0"
   # Pin the exact image, e.g. "sha256:..." (from the release notes or `cosign verify`).
   # When set, the image is pulled by digest and the tag is ignored.
   digest: ""

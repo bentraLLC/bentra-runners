@@ -27,7 +27,8 @@ STEP_KEY = "trigger_workflow"
 KIND = "trigger_workflow"
 CHECK_NAME = "Bentra workflow"
 CHILD_RUN = "child_run"
-CONFLICTING_KEYS = ("run", "module", "github_workflow_dispatch", "infrastructure", "approval")
+CONFLICTING_KEYS = ("run", "module", "github_workflow_dispatch", "infrastructure", "approval",
+                    "stack")
 ALLOWED_KEYS = {"workflow", "inputs", "wait", "timeout_minutes", "fail_on_child_failure", "auto_approve"}
 INPUT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_INPUTS = 50
