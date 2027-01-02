@@ -1,0 +1,17 @@
+Bentra Runner {{ .Chart.AppVersion }} installed.
+
+Mode: {{ if .Values.keda.enabled }}KEDA ScaledJob (ephemeral per-job pods){{ else if .Values.deployment.enabled }}Deployment (always-on){{ else }}None — enable either deployment.enabled or keda.enabled{{ end }}
+
+Check runner status:
+  kubectl get {{ if .Values.keda.enabled }}scaledjob{{ else }}deployment{{ end }} -n {{ .Release.Namespace }} {{ include "bentra-runner.fullname" . }}
+
+View runner logs:
+  kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "bentra-runner.name" . }} --tail=50
+
+The runner will appear as connected in the Bentra UI once it starts and authenticates with:
+  Control plane: {{ .Values.runner.controlPlane }}
+{{- if .Values.keda.enabled }}
+
+KEDA mode requires KEDA v2+ installed in the cluster.
+Queue-depth API: {{ .Values.runner.controlPlane }}/api/v1/runner/queue-depth/
+{{- end }}

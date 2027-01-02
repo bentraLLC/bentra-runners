@@ -1,0 +1,339 @@
+{
+ "context": {
+  "inputs": {
+   "environment": "production",
+   "count": 5,
+   "ratio": 1.5,
+   "enabled": true,
+   "regions": [
+    "us-east-1",
+    "eu-west-1"
+   ],
+   "tags": {
+    "team": "core"
+   },
+   "empty": "",
+   "password": "hunter2!"
+  },
+  "vars": {
+   "REGION": "us-east-1",
+   "LIMIT": 10,
+   "API_KEY": "s3cr3t-value"
+  },
+  "steps": {
+   "lookup": {
+    "outputs": {
+     "exists": true,
+     "status": 404,
+     "name": "bucket-a",
+     "nested": {
+      "items": [
+       "a",
+       "b"
+      ]
+     }
+    },
+    "outcome": "success",
+    "conclusion": "success"
+   },
+   "flaky": {
+    "outputs": {},
+    "outcome": "failure",
+    "conclusion": "success"
+   }
+  },
+  "secret_inputs": [
+   "password"
+  ],
+  "secret_vars": [
+   "API_KEY"
+  ]
+ },
+ "results": [
+  [
+   "inputs.environment == 'production'",
+   true
+  ],
+  [
+   "inputs.environment == 'Production'",
+   false
+  ],
+  [
+   "inputs.environment != 'staging'",
+   true
+  ],
+  [
+   "inputs.count > 3",
+   true
+  ],
+  [
+   "inputs.count >= 5 && inputs.count <= 5",
+   true
+  ],
+  [
+   "inputs.count < 5",
+   false
+  ],
+  [
+   "inputs.ratio > 1",
+   true
+  ],
+  [
+   "inputs.count == 5.0",
+   true
+  ],
+  [
+   "inputs.count == '5'",
+   false
+  ],
+  [
+   "inputs.enabled == true",
+   true
+  ],
+  [
+   "inputs.enabled",
+   true
+  ],
+  [
+   "!inputs.enabled",
+   false
+  ],
+  [
+   "inputs.enabled == 1",
+   false
+  ],
+  [
+   "inputs.missing == null",
+   true
+  ],
+  [
+   "inputs.missing != null",
+   false
+  ],
+  [
+   "inputs.empty == ''",
+   true
+  ],
+  [
+   "inputs.empty == null",
+   false
+  ],
+  [
+   "vars.REGION == 'us-east-1'",
+   true
+  ],
+  [
+   "vars.region == 'us-east-1'",
+   true
+  ],
+  [
+   "vars.LIMIT > inputs.count",
+   true
+  ],
+  [
+   "steps.lookup.outputs.exists == true",
+   true
+  ],
+  [
+   "steps.lookup.outputs.exists != true",
+   false
+  ],
+  [
+   "steps.lookup.outputs.status == 404",
+   true
+  ],
+  [
+   "steps.lookup.outputs.nested.items[1] == 'b'",
+   true
+  ],
+  [
+   "steps.lookup.outputs.nested.items[9] == null",
+   true
+  ],
+  [
+   "steps.lookup.outputs.nope == null",
+   true
+  ],
+  [
+   "steps.lookup.outcome == 'success'",
+   true
+  ],
+  [
+   "steps.flaky.outcome == 'failure' && steps.flaky.conclusion == 'success'",
+   true
+  ],
+  [
+   "inputs.tags.team == 'core'",
+   true
+  ],
+  [
+   "inputs.tags['team'] == 'core'",
+   true
+  ],
+  [
+   "contains(inputs.regions, 'us-east-1')",
+   true
+  ],
+  [
+   "contains(inputs.regions, 'ap-south-1')",
+   false
+  ],
+  [
+   "contains(inputs.environment, 'prod')",
+   true
+  ],
+  [
+   "contains(inputs.missing, 'x')",
+   false
+  ],
+  [
+   "startsWith(inputs.environment, 'prod')",
+   true
+  ],
+  [
+   "endsWith(steps.lookup.outputs.name, '-b')",
+   false
+  ],
+  [
+   "inputs.environment == 'production' || inputs.count > 100",
+   true
+  ],
+  [
+   "inputs.environment == 'staging' || inputs.count > 100",
+   false
+  ],
+  [
+   "inputs.environment == 'staging' && inputs.count > 3 || inputs.enabled",
+   true
+  ],
+  [
+   "inputs.environment == 'staging' && (inputs.count > 3 || inputs.enabled)",
+   false
+  ],
+  [
+   "!(inputs.count > 3)",
+   false
+  ],
+  [
+   "${{ inputs.count > 3 }}",
+   true
+  ],
+  [
+   "inputs.environment == 'it''s'",
+   false
+  ],
+  [
+   "true",
+   true
+  ],
+  [
+   "inputs.count > -1",
+   true
+  ]
+ ],
+ "evaluation_errors": [
+  "inputs.environment",
+  "inputs.count",
+  "inputs.missing",
+  "inputs.environment > 3",
+  "inputs.missing < 3",
+  "inputs.environment && inputs.enabled",
+  "!inputs.environment",
+  "contains(inputs.count, 'x')",
+  "startsWith(inputs.count, 'x')",
+  "vars.API_KEY == 'x'",
+  "vars.api_key == 'x'",
+  "inputs.password != null"
+ ],
+ "syntax_errors": [
+  "",
+  "   ",
+  "inputs.environment ==",
+  "== 'x'",
+  "inputs.environment = 'x'",
+  "inputs.environment == 'x",
+  "(inputs.count > 3",
+  "inputs.count > 3)",
+  "env.HOME == 'x'",
+  "github.ref == 'x'",
+  "inputs",
+  "vars",
+  "steps.lookup",
+  "steps.lookup.result == 'x'",
+  "steps.lookup.outputs == null",
+  "vars.A.B == 1",
+  "unknown(inputs.count)",
+  "contains(inputs.regions)",
+  "inputs.count > 3 inputs.enabled",
+  "inputs.count + 1 > 3",
+  "${{ inputs.count > 3",
+  "inputs..count > 3",
+  "success(1)",
+  "failure('apply')",
+  "always(true)",
+  "cancelled()",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ ],
+ "runs_after_failure": [
+  [
+   "failure()",
+   true
+  ],
+  [
+   "always()",
+   true
+  ],
+  [
+   "always() && inputs.count > 3",
+   true
+  ],
+  [
+   "!failure()",
+   true
+  ],
+  [
+   "steps.apply.outcome == 'failure'",
+   true
+  ],
+  [
+   "'failure' == steps.apply.conclusion",
+   true
+  ],
+  [
+   "inputs.environment == 'production' && (steps.apply.outcome == 'failure')",
+   true
+  ],
+  [
+   "contains(inputs.regions, 'x') || steps.apply.outcome == 'failure'",
+   true
+  ],
+  [
+   "success()",
+   false
+  ],
+  [
+   "steps.apply.outcome == 'success'",
+   false
+  ],
+  [
+   "steps.apply.outcome != 'failure'",
+   false
+  ],
+  [
+   "steps.apply.outputs.state == 'failure'",
+   false
+  ],
+  [
+   "inputs.result == 'failure'",
+   false
+  ],
+  [
+   "inputs.environment == 'production'",
+   false
+  ],
+  [
+   "true",
+   false
+  ]
+ ]
+}

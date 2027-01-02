@@ -1,0 +1,229 @@
+image:
+  repository: ghcr.io/bentrallc/runner
+  tag: "1.0.0"
+  # Pin the exact image, e.g. "sha256:..." (from the release notes or `cosign verify`).
+  # When set, the image is pulled by digest and the tag is ignored.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# imagePullSecrets: for private registry mirrors (enterprise / airgap)
+# Example:
+#   imagePullSecrets:
+#     - name: my-registry-secret
+imagePullSecrets: []
+
+runner:
+  # Required unless existingSecret is set: RunnerToken from Bentra UI (format: rnr_...)
+  token: ""
+  # A Secret you manage yourself (External Secrets, Sealed Secrets, CSI driver) with the key
+  # BENTRA_RUNNER_TOKEN. The token then never appears in Helm values or release history.
+  existingSecret: ""
+  controlPlane: "https://app.bentralabs.com"
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  # Annotations to add to the service account: how a runner gets a cloud identity without
+  # stored credentials (AKS workload identity, EKS IRSA, GKE Workload Identity). See
+  # docs/cloud-authentication.md; AKS also needs podLabels.
+  annotations: {}
+  # Override the generated service account name
+  name: ""
+
+# Infrastructure steps (OpenTofu / Terraform); docs/infrastructure-steps.md.
+infrastructure:
+  # Air-gapped pools: a base URL that serves the publisher's release files in the
+  # publisher's layout, in place of github.com (OpenTofu) and releases.hashicorp.com
+  # (Terraform). Signatures and checksums are verified all the same.
+  mirror:
+    opentofu: ""
+    terraform: ""
+  # Only for Stacks that keep their state in your own backend: a Secret you create whose
+  # key holds base64 of 32 random bytes (`openssl rand -base64 32`). The runner encrypts
+  # saved plans with it before they leave your network. Every runner of the pool needs the
+  # same key. Set on the claimer only: steps run as the executor's user.
+  planKeySecret:
+    name: ""
+    key: "RUNNER_PLAN_KEY"
+
+# Deployment — always-on worker (default mode, no external dependencies)
+# The runner long-polls Bentra over HTTPS (outbound 443 only) and processes jobs as they arrive.
+# Works on any Kubernetes cluster with no additional tooling required.
+deployment:
+  enabled: true
+  replicas: 1
+
+# KEDA ScaledJob — ephemeral per-job pods (optional, requires KEDA v2+)
+# When enabled, KEDA polls the Bentra queue-depth API to scale pods up/down.
+# Provides stronger isolation: each job runs in a fresh pod and exits on completion.
+# Disable `deployment` and enable `keda` to use this mode exclusively.
+keda:
+  enabled: false
+  pollingInterval: 15
+  minReplicas: 0
+  maxReplicas: 10
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+
+# Each pod runs two containers. The claimer holds the runner token, claims
+# jobs and heartbeats them. The executor runs the steps as another user with no token, and
+# kills every leftover process and wipes its workspace, /tmp and home after each job.
+claimer:
+  uid: 1000
+  resources:
+    requests:
+      memory: "64Mi"
+      cpu: "50m"
+    limits:
+      memory: "256Mi"
+      cpu: "250m"
+
+executor:
+  uid: 1001
+
+# Module environments kept across jobs (runners/sealing.py). A third container, the only one
+# that can write the cache, stores each environment the executor built before a job's own
+# process started; the executor reads it and can't change it. Deployment pods only: a KEDA
+# one-job pod builds its environments itself.
+cache:
+  enabled: true
+  uid: 1002
+  # Change it to make every runner in the pool build its environments again.
+  epoch: ""
+  # The cache's emptyDir: it lasts as long as the pod.
+  sealedSize: "10Gi"
+  # The oldest environments are dropped past this (bytes; 6 GiB). One environment may be up
+  # to 3 GiB, so keep this at least 3 GiB under sealedSize.
+  sealedBytes: "6442450944"
+  # A ReadWriteMany PVC in place of the emptyDir: environments survive pod restarts and are
+  # shared by every runner pod of this release. Its filesystem must support flock; on one
+  # that doesn't, cached environments are not used.
+  existingClaim: ""
+  resources:
+    requests:
+      memory: "32Mi"
+      cpu: "20m"
+    limits:
+      memory: "256Mi"
+      cpu: "500m"
+
+# The executor's resources (it runs the steps).
+resources:
+  requests:
+    memory: "512Mi"
+    cpu: "500m"
+  limits:
+    memory: "2Gi"
+    cpu: "2000m"
+
+# The executor's writable space. /workspace (job directories and what steps install into
+# them, module packages), /tmp and the home directory (user-level installs: uv tools, npm
+# global packages, extra Python versions) are emptyDirs wiped after every job. Snapshot archives (encrypted as Bentra
+# stores them) are cached across jobs in /cache, re-hashed on every use.
+workspace:
+  size: "5Gi"
+  tmpSize: "2Gi"
+  homeSize: "2Gi"
+  cacheSize: "5Gi"
+  # A ReadWriteMany PVC for the snapshot cache, shared by every runner pod, in place of the
+  # emptyDir (runners lock per archive, so they can share it safely).
+  existingClaim: ""
+  # Least recently used snapshot archives are dropped past this (bytes; 1 GiB).
+  snapshotCacheBytes: "1073741824"
+
+# Seconds a runner pod gets to finish its job after SIGTERM (rolling update, scale-down,
+# node drain). Empty: 7800, or config.executionTimeout + config.stepTimeout + 300 when
+# executionTimeout is above 7200, the two hours Bentra gives a Stack's run. A node drain may
+# allow less: cluster autoscalers cap it (often at 10 minutes).
+terminationGracePeriodSeconds: ""
+
+config:
+  executionTimeout: "1800"
+  stepTimeout: "300"
+  logLevel: "INFO"
+  logStreamingEnabled: "true"
+  # Log lines per request to Bentra (at most 1000).
+  logBatchSize: "100"
+  logBatchFlushInterval: "0.2"
+  # Set to "false" when using self-signed certs or plain HTTP in local dev
+  tlsVerify: "true"
+
+# Restrict what runner pods (and so workflow steps) can reach on the network. Off by
+# default because it needs a CNI that enforces NetworkPolicy and because workflows often
+# deploy to private addresses: turn it on and list those in extraEgress.
+networkPolicy:
+  enabled: false
+  # TCP ports allowed to public addresses.
+  egressPorts: [443]
+  # Never reachable on those ports: the cloud metadata endpoint and private ranges.
+  blockedCidrs:
+    - 169.254.0.0/16
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+  # Namespace of the cluster's DNS service: the only place port 53 is allowed to.
+  dnsNamespace: kube-system
+  # Extra NetworkPolicy egress rules, e.g. a private Bentra, a database subnet, or the
+  # Kubernetes API server your workflows run kubectl against:
+  #   extraEgress:
+  #     - to: [{ipBlock: {cidr: 10.20.0.0/16}}]
+  #       ports: [{port: 5432, protocol: TCP}]
+  extraEgress: []
+
+# Pod scheduling — target specific node pools or work around taints
+nodeSelector: {}
+# Example:
+#   nodeSelector:
+#     cloud.google.com/gke-nodepool: runners
+
+tolerations: []
+# Example:
+#   tolerations:
+#     - key: "dedicated"
+#       operator: "Equal"
+#       value: "runners"
+#       effect: "NoSchedule"
+
+affinity: {}
+
+# Annotations and labels applied to each runner Pod
+podAnnotations: {}
+# Example (Datadog tracing, Linkerd mesh, etc.):
+#   podAnnotations:
+#     ad.datadoghq.com/worker.logs: '[{"source":"bentra","service":"runner"}]'
+
+podLabels: {}
+# Example (AKS workload identity; docs/cloud-authentication.md):
+#   podLabels:
+#     azure.workload.identity/use: "true"
+
+# Extra environment variables injected into both containers. Steps can read them: never
+# put a secret here (use a Bentra variable collection).
+# Useful for custom CA bundles, proxy settings, tool overrides, etc.
+extraEnv: []
+# Example:
+#   extraEnv:
+#     - name: HTTP_PROXY
+#       value: "http://proxy.corp.example.com:3128"
+#     - name: CUSTOM_TOOL_PATH
+#       value: "/usr/local/bin/mytool"
+
+# Extra volume mounts for the executor container (e.g. corporate CA bundle). They are not
+# wiped between jobs: mount read-only, never anything one job must not see from another.
+extraVolumeMounts: []
+# Example:
+#   extraVolumeMounts:
+#     - name: ca-bundle
+#       mountPath: /etc/ssl/certs/corporate-ca.crt
+#       subPath: ca.crt
+#       readOnly: true
+
+# Extra volumes to attach to the Pod (paired with extraVolumeMounts)
+extraVolumes: []
+# Example:
+#   extraVolumes:
+#     - name: ca-bundle
+#       configMap:
+#         name: corporate-ca-bundle

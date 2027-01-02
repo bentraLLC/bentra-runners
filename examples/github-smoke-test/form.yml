@@ -1,0 +1,17 @@
+name: "GitHub API Smoke Test"
+description: >-
+  Runs a live GitHub API round-trip (create, write a file, verify, delete a
+  throwaway repo) to test this runner end-to-end. Before submitting, attach a
+  Variable Collection to this workflow with a secret key `github_token` set to
+  a GitHub personal access token with `repo` scope.
+
+body:
+  - type: input
+    id: github_owner
+    attributes:
+      label: "GitHub owner (org or user)"
+      description: "Where to create the test repo. Leave blank to use the token's own account."
+      input_type: text
+      placeholder: "my-org"
+    validations:
+      required: false

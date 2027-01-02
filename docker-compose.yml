@@ -1,0 +1,57 @@
+# docker-compose.yml
+# Local development: runs the Bentra orchestrator connected to the Docker socket.
+# The orchestrator spawns ephemeral bentra-runner worker containers on the
+# bentra-runners network for each job it claims.
+#
+# Usage:
+#   export BENTRA_RUNNER_TOKEN=rnr_...
+#   docker compose up --build
+#
+# Or use dev-docker.sh which handles building both images first:
+#   scripts/dev/dev-docker.sh
+
+services:
+  orchestrator:
+    build:
+      context: runners
+      dockerfile: Dockerfile.orchestrator
+    environment:
+      - BENTRA_API_URL=${BENTRA_API_URL:-http://host.docker.internal:8000}
+      - BENTRA_RUNNER_TOKEN=${BENTRA_RUNNER_TOKEN}
+      - BENTRA_RUNNER_NAME=${BENTRA_RUNNER_NAME:-docker-local}
+      - BENTRA_RUNNER_LABELS=${BENTRA_RUNNER_LABELS:-}
+      - BENTRA_MAX_REPLICAS=${BENTRA_MAX_REPLICAS:-5}
+      - BENTRA_RUNNER_IMAGE=${BENTRA_RUNNER_IMAGE:-bentra-runner:latest}
+      - BENTRA_TLS_VERIFY=${BENTRA_TLS_VERIFY:-false}
+      - DOCKER_NETWORK=bentra-runners
+      - POLL_INTERVAL=${POLL_INTERVAL:-5}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # What each job's container may use (see SECURITY.md).
+      - BENTRA_WORKER_MEMORY=${BENTRA_WORKER_MEMORY:-2g}
+      - BENTRA_WORKER_CPUS=${BENTRA_WORKER_CPUS:-2}
+      - BENTRA_WORKER_PIDS=${BENTRA_WORKER_PIDS:-1024}
+    volumes:
+      # Docker socket mount — allows orchestrator to spawn sibling worker containers.
+      # Whoever can use this socket controls the host: the orchestrator runs no customer
+      # code, and job containers never get the socket.
+      - /var/run/docker.sock:/var/run/docker.sock
+    # To run the orchestrator itself without root, give it the socket's group:
+    #   user: "10001"
+    #   group_add: ["<gid of /var/run/docker.sock on the host>"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    networks:
+      - bentra-runners
+    restart: unless-stopped
+    # On `docker compose down` the orchestrator finishes the jobs it has claimed first; a
+    # Stack's run may take two hours.
+    stop_grace_period: 130m
+
+networks:
+  bentra-runners:
+    driver: bridge
+    # Explicit name so spawned worker containers can join by this exact name
+    name: bentra-runners

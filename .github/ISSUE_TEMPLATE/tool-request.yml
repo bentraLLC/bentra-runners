@@ -1,0 +1,30 @@
+name: Tool request
+description: Ask for a tool or version to be preinstalled in the runner image.
+labels: [tool-request, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Steps can install almost anything themselves (`uv`, `npm`, user-prefix installers; see "Software and image support" in the README), and you can build your own image from ours.
+        A tool belongs in the image when many workflows need it, it needs root to install, or installing it per job is slow.
+  - type: input
+    id: tool
+    attributes:
+      label: Tool and version
+      placeholder: "helm 3.x"
+    validations:
+      required: true
+  - type: input
+    id: homepage
+    attributes:
+      label: Homepage and license
+      placeholder: "https://helm.sh, Apache-2.0"
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it belongs in the image
+      description: Who needs it, and why installing it in a step or a custom image does not work well.
+    validations:
+      required: true

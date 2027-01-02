@@ -1,0 +1,164 @@
+{
+ "format_version": "1.2",
+ "terraform_version": "1.5.7",
+ "planned_values": {
+  "root_module": {
+   "resources": [
+    {
+     "address": "terraform_data.configured",
+     "mode": "managed",
+     "type": "terraform_data",
+     "name": "configured",
+     "provider_name": "terraform.io/builtin/terraform",
+     "schema_version": 0,
+     "values": {
+      "id": "conf-id",
+      "input": null,
+      "output": null,
+      "triggers_replace": null
+     },
+     "sensitive_values": {}
+    },
+    {
+     "address": "terraform_data.generated",
+     "mode": "managed",
+     "type": "terraform_data",
+     "name": "generated",
+     "provider_name": "terraform.io/builtin/terraform",
+     "schema_version": 0,
+     "values": {
+      "id": "gen-id",
+      "input": null,
+      "output": null,
+      "triggers_replace": null
+     },
+     "sensitive_values": {}
+    }
+   ]
+  }
+ },
+ "resource_changes": [
+  {
+   "address": "terraform_data.configured",
+   "mode": "managed",
+   "type": "terraform_data",
+   "name": "configured",
+   "provider_name": "terraform.io/builtin/terraform",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "before": {
+     "id": "conf-id",
+     "input": null,
+     "output": null,
+     "triggers_replace": null
+    },
+    "after": {
+     "id": "conf-id",
+     "input": null,
+     "output": null,
+     "triggers_replace": null
+    },
+    "after_unknown": {},
+    "before_sensitive": {},
+    "after_sensitive": {},
+    "importing": {
+     "id": "conf-id"
+    }
+   }
+  },
+  {
+   "address": "terraform_data.generated",
+   "mode": "managed",
+   "type": "terraform_data",
+   "name": "generated",
+   "provider_name": "terraform.io/builtin/terraform",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "before": {
+     "id": "gen-id",
+     "input": null,
+     "output": null,
+     "triggers_replace": null
+    },
+    "after": {
+     "id": "gen-id",
+     "input": null,
+     "output": null,
+     "triggers_replace": null
+    },
+    "after_unknown": {},
+    "before_sensitive": {},
+    "after_sensitive": {},
+    "importing": {
+     "id": "gen-id"
+    },
+    "generated_config": "resource \"terraform_data\" \"generated\" {\n  input            = null\n  triggers_replace = null\n}"
+   }
+  }
+ ],
+ "prior_state": {
+  "format_version": "1.0",
+  "terraform_version": "1.5.7",
+  "values": {
+   "root_module": {
+    "resources": [
+     {
+      "address": "terraform_data.configured",
+      "mode": "managed",
+      "type": "terraform_data",
+      "name": "configured",
+      "provider_name": "terraform.io/builtin/terraform",
+      "schema_version": 0,
+      "values": {
+       "id": "conf-id",
+       "input": null,
+       "output": null,
+       "triggers_replace": null
+      },
+      "sensitive_values": {}
+     },
+     {
+      "address": "terraform_data.generated",
+      "mode": "managed",
+      "type": "terraform_data",
+      "name": "generated",
+      "provider_name": "terraform.io/builtin/terraform",
+      "schema_version": 0,
+      "values": {
+       "id": "gen-id",
+       "input": null,
+       "output": null,
+       "triggers_replace": null
+      },
+      "sensitive_values": {}
+     }
+    ]
+   }
+  }
+ },
+ "configuration": {
+  "provider_config": {
+   "terraform": {
+    "name": "terraform",
+    "full_name": "terraform.io/builtin/terraform"
+   }
+  },
+  "root_module": {
+   "resources": [
+    {
+     "address": "terraform_data.configured",
+     "mode": "managed",
+     "type": "terraform_data",
+     "name": "configured",
+     "provider_config_key": "terraform",
+     "schema_version": 0
+    }
+   ]
+  }
+ },
+ "timestamp": "2026-12-30T04:04:55Z"
+}

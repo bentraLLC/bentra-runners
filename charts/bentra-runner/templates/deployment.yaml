@@ -1,0 +1,30 @@
+{{- if .Values.deployment.enabled }}
+# Always-on runner — long-polls Bentra over HTTPS and processes jobs as they arrive
+# (claimer + executor containers: templates/_pod.tpl).
+# Default mode. No external dependencies beyond the runner token and control plane URL.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bentra-runner.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bentra-runner.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.deployment.replicas }}
+  selector:
+    matchLabels:
+      {{- include "bentra-runner.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bentra-runner.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "bentra-runner.podSpec" (dict "root" . "once" false) | nindent 6 }}
+{{- end }}
